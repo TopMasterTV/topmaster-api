@@ -208,6 +208,7 @@ vencimentoVersaoOk(
 
 $pdo->exec('DROP ROLE IF EXISTS topmaster_vencimento_limited_test');
 $pdo->exec("CREATE ROLE topmaster_vencimento_limited_test");
+$pdo->exec('GRANT topmaster_vencimento_limited_test TO SESSION_USER WITH INHERIT FALSE, SET TRUE');
 $pdo->exec('GRANT USAGE ON SCHEMA public TO topmaster_vencimento_limited_test');
 $pdo->exec('GRANT SELECT (id), UPDATE (vencimento) ON public.sistemas TO topmaster_vencimento_limited_test');
 $pdo->exec('SET ROLE topmaster_vencimento_limited_test');

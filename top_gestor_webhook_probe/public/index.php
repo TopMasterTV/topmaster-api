@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 require_once dirname(__DIR__) . '/src/TopGestorPostgresProcessor.php';
+require_once dirname(__DIR__) . '/src/TopGestorConnectionDiagnostic.php';
 require_once dirname(__DIR__) . '/src/Probe.php';
 header('Content-Type: application/json; charset=utf-8');
 $method = strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? 'GET'));
@@ -11,6 +12,47 @@ $path = (string) (parse_url((string) ($_SERVER['REQUEST_URI'] ?? '/'), PHP_URL_P
 if ($method === 'GET' && $path === '/health') {
     http_response_code(200);
     echo json_encode(['ok'=>true,'service'=>'top-gestor-webhook-probe','database_accessed'=>false], JSON_UNESCAPED_SLASHES);
+    exit;
+}
+
+$headers = function_exists('getallheaders') ? getallheaders() : [];
+if (!is_array($headers)) $headers = [];
+foreach ($_SERVER as $name => $value) {
+    if (str_starts_with($name, 'HTTP_') && is_string($value)) {
+        $headerName = str_replace('_', '-', substr($name, 5));
+        $headers[$headerName] = $value;
+    }
+}
+$safeHeaders = [];
+foreach ($headers as $name=>$value) {
+    if (is_string($name) && is_string($value)) $safeHeaders[$name] = $value;
+}
+
+if ($method === 'GET' && $path === TopGestorConnectionDiagnostic::PATH) {
+    try {
+        if (getenv('TOPGESTOR_CONNECTION_DIAGNOSTIC_ENABLED') !== '1') {
+            throw new RuntimeException('DIAGNOSTIC_DISABLED');
+        }
+        $diagnosticSecret = getenv('TOPGESTOR_CONNECTION_DIAGNOSTIC_SECRET');
+        $databaseUrl = getenv('TOPGESTOR_DATABASE_URL');
+        if (!is_string($diagnosticSecret) || !is_string($databaseUrl) || trim($databaseUrl) === '') {
+            throw new RuntimeException('DIAGNOSTIC_CONFIGURATION_INVALID');
+        }
+        $diagnostic = new TopGestorConnectionDiagnostic(
+            $diagnosticSecret,
+            static fn (): bool => TopGestorPostgresConnectionCheck::run(trim($databaseUrl)),
+        );
+        $diagnosticResult = $diagnostic->handle($method, $path, $safeHeaders);
+        header('Content-Type: text/plain; charset=utf-8');
+        header('Cache-Control: no-store');
+        http_response_code($diagnosticResult['status']);
+        echo $diagnosticResult['code'];
+    } catch (Throwable) {
+        header('Content-Type: text/plain; charset=utf-8');
+        header('Cache-Control: no-store');
+        http_response_code(503);
+        echo 'DIAGNOSTIC_UNAVAILABLE';
+    }
     exit;
 }
 if ($method !== 'POST' || $path !== '/webhooks/top-gestor') {
@@ -25,18 +67,6 @@ function requiredProbeEnvironment(string $name): string
 }
 
 try {
-    $headers = function_exists('getallheaders') ? getallheaders() : [];
-    if (!is_array($headers)) {
-        $headers = [];
-    }
-    foreach ($_SERVER as $name => $value) {
-        if (str_starts_with($name, 'HTTP_') && is_string($value)) {
-            $headerName = str_replace('_', '-', substr($name, 5));
-            $headers[$headerName] = $value;
-        }
-    }
-    $safeHeaders = [];
-    foreach ($headers as $name=>$value) if (is_string($name) && is_string($value)) $safeHeaders[$name] = $value;
     $rawBody = file_get_contents('php://input');
     if (!is_string($rawBody)) throw new RuntimeException('REQUEST_BODY_UNAVAILABLE');
 

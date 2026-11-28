@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 require_once dirname(__DIR__) . '/src/TopGestorPostgresProcessor.php';
+require_once dirname(__DIR__) . '/src/TopGestorConnectionDiagnostic.php';
 require_once dirname(__DIR__) . '/src/Probe.php';
 require_once dirname(__DIR__) . '/src/TopGestorControlledRecovery.php';
 
@@ -219,6 +220,46 @@ foreach($indicatorCases as [$caseName,$caseFixture,$usuarioPresent,$usuarioFille
     }
     cleanup($dir);
 }
+
+$connectionDiagnosticSecret = 'TEST_ONLY_CONNECTION_DIAGNOSTIC_SECRET_32_BYTES';
+$connectionCheckCalls = 0;
+$connectionDiagnostic = new TopGestorConnectionDiagnostic(
+    $connectionDiagnosticSecret,
+    static function () use (&$connectionCheckCalls): bool {
+        $connectionCheckCalls++;
+        return true;
+    },
+);
+$deniedConnectionDiagnostic = $connectionDiagnostic->handle(
+    'GET',
+    TopGestorConnectionDiagnostic::PATH,
+    [],
+);
+ok($deniedConnectionDiagnostic === ['status'=>401,'code'=>'AUTHENTICATION_FAILED'], 'diagnostico PostgreSQL rejeita acesso sem autenticacao');
+ok($connectionCheckCalls === 0, 'acesso negado nao tenta conectar ao PostgreSQL');
+
+$validConnectionDiagnostic = $connectionDiagnostic->handle(
+    'GET',
+    TopGestorConnectionDiagnostic::PATH,
+    ['Authorization'=>'Bearer '.$connectionDiagnosticSecret],
+);
+ok($validConnectionDiagnostic === ['status'=>200,'code'=>'CONNECTION_OK'], 'diagnostico PostgreSQL aceita segredo independente valido');
+ok($connectionCheckCalls === 1, 'autenticacao valida executa uma unica verificacao');
+
+$failedConnectionDiagnostic = new TopGestorConnectionDiagnostic(
+    $connectionDiagnosticSecret,
+    static function (): bool { throw new PDOException('PRIVATE_DATABASE_MESSAGE', 0); },
+);
+$failedConnectionResult = $failedConnectionDiagnostic->handle(
+    'GET',
+    TopGestorConnectionDiagnostic::PATH,
+    ['authorization'=>'Bearer '.$connectionDiagnosticSecret],
+);
+ok($failedConnectionResult === ['status'=>503,'code'=>'CONNECTION_FAILED'], 'falha PostgreSQL retorna somente codigo sanitizado');
+ok(!str_contains(json_encode($failedConnectionResult) ?: '', 'PRIVATE_DATABASE_MESSAGE'), 'falha nao expoe mensagem do banco');
+
+ok(preg_match('/\A\s*SELECT\b/i', TopGestorPostgresConnectionCheck::READ_ONLY_SQL) === 1, 'diagnostico PostgreSQL usa SELECT');
+ok(preg_match('/\b(INSERT|UPDATE|DELETE|ALTER|CREATE|DROP|TRUNCATE|GRANT|REVOKE)\b/i', TopGestorPostgresConnectionCheck::READ_ONLY_SQL) === 0, 'diagnostico PostgreSQL nao possui instrucao de escrita ou DDL');
 
 // Capture mode still rejects invalid authentication and unauthorized input before REST.
 $dir=directory('capture-signature');$logs=[];$api=new FakeProbeApi(fixture());$service=probe($api,$dir,$secret,$logs,$capture);

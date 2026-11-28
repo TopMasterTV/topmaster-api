@@ -1,5 +1,11 @@
-tests/
-migrations/
+tests/*
+!tests/topgestor_render/
+!tests/topgestor_render/**
+!tests/topgestor_webhook_postgres18_integration_test.php
+!tests/topmaster_sistema_vencimento_versoes_postgres18_integration_test.php
+migrations/*
+!migrations/016_criar_topmaster_sistema_vencimento_versoes.sql
+!migrations/017_criar_topgestor_webhook_eventos.sql
 alterar_tabela_clientes_admin.php
 atualizar_clientes_admin_padrao.php
 criar_tabela_admins.php

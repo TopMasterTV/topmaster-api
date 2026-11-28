@@ -2,6 +2,7 @@
 
 declare(strict_types=1);
 
+require_once dirname(__DIR__) . '/src/TopGestorPostgresProcessor.php';
 require_once dirname(__DIR__) . '/src/Probe.php';
 header('Content-Type: application/json; charset=utf-8');
 $method = strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? 'GET'));
@@ -58,12 +59,33 @@ try {
     $renewalCapture = $captureMode
         ? new TopGestorRenewalCapture(requiredProbeEnvironment('TOPGESTOR_CAPTURE_CORRELATION_KEY'))
         : null;
+    $persistenceProcessor = null;
+    $persistenceEventKey = null;
+    $persistenceMode = getenv('TOPGESTOR_PERSISTENCE_MODE') ?: 'simulate';
+    $persistenceUrl = getenv('TOPGESTOR_DATABASE_URL');
+    if (is_string($persistenceUrl) && trim($persistenceUrl) !== '') {
+        $persistenceEventKey = requiredProbeEnvironment('TOPGESTOR_EVENT_HMAC_KEY');
+        $pilot = [
+            'sistema_id'=>getenv('TOPGESTOR_PILOT_SYSTEM_ID') ?: null,
+            'cliente_id'=>getenv('TOPGESTOR_PILOT_CLIENT_ID') ?: null,
+            'observed_expiration'=>getenv('TOPGESTOR_PILOT_OBSERVED_EXPIRATION') ?: null,
+            'confirmed_expiration'=>getenv('TOPGESTOR_PILOT_CONFIRMED_EXPIRATION') ?: null,
+        ];
+        $persistenceProcessor = new TopGestorPdoWebhookProcessor(
+            TopGestorRestrictedPdoFactory::connect(trim($persistenceUrl)),
+            requiredProbeEnvironment('TOPGESTOR_CREDENTIAL_HMAC_KEY'),
+            $pilot,
+        );
+    }
     $probe = new TopGestorWebhookProbe(
         $apiClient, $guard, $secret, requiredProbeEnvironment('TOPGESTOR_EXPECTED_GP_PRODUCT_ID'),
         getenv('TOPGESTOR_EXPECTED_GP_PRODUCT_NAME') ?: 'Sistema GP',
         is_string($baseline) && trim($baseline) !== '' ? trim($baseline) : null,
         null,
         $renewalCapture,
+        $persistenceProcessor,
+        $persistenceMode,
+        $persistenceEventKey,
     );
     $result = $probe->handle($method, $path, $safeHeaders, $rawBody);
     http_response_code($result['status']);

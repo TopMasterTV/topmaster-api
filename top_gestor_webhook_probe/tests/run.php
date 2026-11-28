@@ -2,7 +2,12 @@
 
 declare(strict_types=1);
 
+require_once dirname(__DIR__) . '/src/TopGestorPostgresProcessor.php';
 require_once dirname(__DIR__) . '/src/Probe.php';
+require_once dirname(__DIR__) . '/src/TopGestorControlledRecovery.php';
+
+ok(topGestorRecoveryOption(['--customer=143502'], 'customer') === '143502', 'recovery CLI parses valued options');
+ok(topGestorRecoveryHasFlag(['--prepare-rest-confirmation'], 'prepare-rest-confirmation'), 'recovery CLI parses flags');
 
 final class FakeProbeApi implements TopGestorProbeApiClient
 {
@@ -282,5 +287,123 @@ ok($result['status']===202,'evento diferente ignorado');ok($api->calls===0,'even
 $dir=directory('product');$logs=[];$api=new FakeProbeApi(fixture('9999','Sistema OUTRO'));$service=probe($api,$dir,$secret,$logs);$product=signed($secret,(int) TopGestorWebhookProbe::ALLOWED_CUSTOMER_ID,'product');
 $result=$service->handle('POST','/webhooks/top-gestor',$jsonHeaders+['X-Hub-Signature-256'=>$product['signature']],$product['body']);
 ok($result['status']===502,'produto principal nao GP rejeitado');ok($api->calls===1,'produto validado pela REST');cleanup($dir);
+
+final class FakeTopGestorExactSystemQuery implements TopGestorExactSystemQuery
+{
+    public int $calls = 0;
+    /** @var list<array<string,mixed>> */
+    public array $received = [];
+    /** @param list<array<string,mixed>> $systems */
+    public function __construct(private readonly array $systems) {}
+    public function findByExactCredentials(string $usuario, string $senha): array
+    {
+        $this->calls++;
+        $this->received[] = ['usuario'=>$usuario,'senha'=>$senha];
+        return array_values(array_filter($this->systems, static fn (array $system): bool =>
+            ($system['usuario'] ?? null) === $usuario && ($system['senha'] ?? null) === $senha
+        ));
+    }
+}
+
+final class FakeTopGestorRenewalEventControl implements TopGestorRenewalEventControl
+{
+    /** @var array<string,array<string,mixed>> */
+    public array $plans = [];
+    /** @var array<string,bool> */
+    private array $reserved = [];
+    public int $reserveCalls = 0;
+    public int $recordCalls = 0;
+    public function __construct(private readonly int $latestSequence = 0) {}
+    public function reserveConfirmedEvent(array $event): array
+    {
+        $this->reserveCalls++;
+        $key = (string)($event['event_key'] ?? '');
+        if (isset($this->reserved[$key])) return ['state'=>'duplicate'];
+        if ((int)($event['source_sequence'] ?? 0) <= $this->latestSequence) return ['state'=>'stale'];
+        $this->reserved[$key] = true;
+        return ['state'=>'reserved'];
+    }
+    public function recordSimulation(string $eventKey, array $plan): void
+    {
+        $this->recordCalls++;
+        $this->plans[$eventKey] = $plan;
+    }
+    public function loadConfirmedPlan(string $eventKey): ?array
+    {
+        return $this->plans[$eventKey] ?? null;
+    }
+}
+
+/** @return array<string,mixed> */
+function processorMain(string $expiration = '2026-12-28'): array
+{
+    return ['usuario'=>'7753499','password'=>'PASSWORD_PROCESSOR_FIXTURE','data_de_vencimento'=>$expiration];
+}
+
+/** @return array<string,mixed> */
+function processorContext(int $sequence = 10, string $suffix = '1'): array
+{
+    return ['event_key'=>hash('sha256','processor-event-'.$suffix),'source_sequence'=>$sequence,'occurred_at'=>'2026-11-28T12:00:00-03:00'];
+}
+
+/** @return array<string,mixed> */
+function processorSystem(int $systemId, int $customerId, string $usuario = '7753499', string $senha = 'PASSWORD_PROCESSOR_FIXTURE', string $expiration = '2026-11-30'): array
+{
+    return ['sistema_id'=>$systemId,'cliente_id'=>$customerId,'usuario'=>$usuario,'senha'=>$senha,
+        'vencimento'=>$expiration,'baseline_token'=>'baseline-'.$systemId,'change_source'=>'manual',
+        'changed_at'=>'2026-11-27T12:00:00-03:00','last_topgestor_sequence'=>9];
+}
+
+// Processor simulation: exact credentials, global matches and no system writes.
+$query=new FakeTopGestorExactSystemQuery([processorSystem(753,470)]);$events=new FakeTopGestorRenewalEventControl();
+$processor=new TopGestorPostgresProcessor($query,$events);$context=processorContext(10,'single');
+$simulation=$processor->process(processorMain(),$context);
+ok(($simulation['status']??'')==='simulado'&&($simulation['matched_count']??0)===1,'processador simula correspondencia unica');
+ok((($simulation['results'][0]??[])['sistema_id']??0)===753&&(($simulation['results'][0]??[])['status']??'')==='simulado','plano identifica somente sistema correspondente');
+ok($query->received===[['usuario'=>'7753499','senha'=>'PASSWORD_PROCESSOR_FIXTURE']],'consulta recebe credenciais exatas sem normalizacao');
+ok(($simulation['writes_executed']??-1)===0&&$events->recordCalls===1,'simulate nao executa gravacao de sistema');
+$prepared=$processor->prepareControlledApplication((string)$context['event_key']);
+ok(($prepared['ready_for_controlled_application']??false)===true&&($prepared['writes_executed']??-1)===0,'evento confirmado pode ser preparado futuramente sem nova renovacao');
+
+$query=new FakeTopGestorExactSystemQuery([processorSystem(753,470),processorSystem(900,812),processorSystem(754,470,'7753499','OTHER_PASSWORD')]);
+$events=new FakeTopGestorRenewalEventControl();$simulation=(new TopGestorPostgresProcessor($query,$events))->process(processorMain(),processorContext(11,'multiple'));
+ok(($simulation['matched_count']??0)===2,'credenciais iguais localizam sistemas de clientes diferentes');
+$matchedIds=array_column($simulation['results']??[],'sistema_id');sort($matchedIds);
+ok($matchedIds===[753,900]&&!in_array(754,$matchedIds,true),'senha diferente e demais sistemas do mesmo cliente sao preservados');
+
+$query=new FakeTopGestorExactSystemQuery([processorSystem(753,470,'7753499','OTHER_PASSWORD')]);$events=new FakeTopGestorRenewalEventControl();
+$simulation=(new TopGestorPostgresProcessor($query,$events))->process(processorMain(),processorContext(12,'none'));
+ok(($simulation['status']??'')==='sem_correspondencia'&&($simulation['matched_count']??-1)===0,'ausencia de correspondencia e sanitizada');
+
+$query=new FakeTopGestorExactSystemQuery([processorSystem(753,470)]);$events=new FakeTopGestorRenewalEventControl();
+$invalid=(new TopGestorPostgresProcessor($query,$events))->process(processorMain('2026-02-30'),processorContext(13,'invalid-date'));
+ok(($invalid['status']??'')==='falha'&&($invalid['code']??'')==='MAIN_EXPIRATION_INVALID','data REST invalida e rejeitada');
+ok($query->calls===0&&$events->reserveCalls===0,'entrada invalida nao consulta sistemas nem reserva evento');
+
+$query=new FakeTopGestorExactSystemQuery([processorSystem(753,470)]);$events=new FakeTopGestorRenewalEventControl();$processor=new TopGestorPostgresProcessor($query,$events);
+$duplicateContext=processorContext(14,'duplicate');$firstSimulation=$processor->process(processorMain(),$duplicateContext);$duplicate=$processor->process(processorMain(),$duplicateContext);
+ok(($firstSimulation['status']??'')==='simulado'&&($duplicate['status']??'')==='conflito'&&($duplicate['code']??'')==='EVENT_DUPLICATE','evento duplicado e bloqueado persistentemente');
+ok($query->calls===1,'evento duplicado nao repete consulta de sistemas');
+
+$query=new FakeTopGestorExactSystemQuery([processorSystem(753,470)]);$events=new FakeTopGestorRenewalEventControl(20);
+$stale=(new TopGestorPostgresProcessor($query,$events))->process(processorMain(),processorContext(19,'stale'));
+ok(($stale['status']??'')==='conflito'&&($stale['code']??'')==='EVENT_STALE','evento atrasado perde precedencia');
+ok($query->calls===0,'evento atrasado nao consulta sistemas');
+
+$changed=processorSystem(753,470);$changed['changed_at']='2026-11-29T12:00:00-03:00';$changed['change_source']='automatic';
+$query=new FakeTopGestorExactSystemQuery([$changed]);$events=new FakeTopGestorRenewalEventControl();
+$simulation=(new TopGestorPostgresProcessor($query,$events))->process(processorMain(),processorContext(21,'later-change'));
+$changedResult=$simulation['results'][0]??[];
+ok(($changedResult['status']??'')==='conflito'&&($changedResult['code']??'')==='LATER_LOCAL_CHANGE_PRECEDES','alteracao posterior manual ou automatica prevalece pelo baseline');
+ok(($simulation['writes_executed']??-1)===0,'conflito em simulate permanece sem gravacao');
+
+$same=processorSystem(753,470,'7753499','PASSWORD_PROCESSOR_FIXTURE','2026-12-28');
+$newer=processorSystem(900,812,'7753499','PASSWORD_PROCESSOR_FIXTURE','2027-01-15');
+$query=new FakeTopGestorExactSystemQuery([$same,$newer]);$events=new FakeTopGestorRenewalEventControl();
+$simulation=(new TopGestorPostgresProcessor($query,$events))->process(processorMain(),processorContext(22,'date-statuses'));
+ok(($simulation['results'][0]['status']??'')==='sem_alteracao','vencimento identico e classificado sem alteracao');
+ok(($simulation['results'][1]['status']??'')==='preservado_mais_recente','vencimento posterior conhecido e preservado apos verificacao de precedencia');
+$serializedSimulation=json_encode([$simulation,$events->plans]);
+foreach(['7753499','PASSWORD_PROCESSOR_FIXTURE'] as $privateValue) ok(is_string($serializedSimulation)&&!str_contains($serializedSimulation,$privateValue),'resultado do processador nao expoe credenciais');
 
 fwrite(STDOUT,"TOP_GESTOR_WEBHOOK_PROBE_TEST_PASS\n");

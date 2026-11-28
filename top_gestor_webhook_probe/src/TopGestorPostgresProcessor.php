@@ -1,0 +1,337 @@
+<?php
+
+declare(strict_types=1);
+
+interface TopGestorExactSystemQuery
+{
+    /**
+     * The implementation must use exact equality for both values and must not
+     * scope the search by customer, reseller, provider or customer name. Each
+     * row must carry a baseline_token that binds the row version, expiration
+     * and exact credential pair without exposing the credentials in results.
+     *
+     * @return list<array<string, mixed>>
+     */
+    public function findByExactCredentials(string $usuario, string $senha): array;
+}
+
+interface TopGestorRenewalEventControl
+{
+    /**
+     * Atomically reserves an already authenticated and REST-confirmed event.
+     * Expected states are reserved, duplicate and stale.
+     *
+     * @param array<string, mixed> $event
+     * @return array{state:string}
+     */
+    public function reserveConfirmedEvent(array $event): array;
+
+    /** @param array<string, mixed> $plan */
+    public function recordSimulation(string $eventKey, array $plan): void;
+
+    /** @return array<string, mixed>|null */
+    public function loadConfirmedPlan(string $eventKey): ?array;
+}
+
+interface TopGestorWebhookPersistenceProcessor
+{
+    /** @return array<string,mixed> */
+    public function process(array $mainCustomer, array $eventContext, string $mode = 'simulate'): array;
+}
+
+final class TopGestorPostgresProcessor implements TopGestorWebhookPersistenceProcessor
+{
+    public const MODE_SIMULATE = 'simulate';
+
+    public function __construct(
+        private readonly TopGestorExactSystemQuery $query,
+        private readonly TopGestorRenewalEventControl $events,
+    ) {}
+
+    /**
+     * @param array<string, mixed> $mainCustomer REST main customer object only
+     * @param array<string, mixed> $eventContext Sanitized, authenticated event metadata
+     * @return array<string, mixed>
+     */
+    public function process(
+        array $mainCustomer,
+        array $eventContext,
+        string $mode = self::MODE_SIMULATE,
+    ): array {
+        if ($mode !== self::MODE_SIMULATE) {
+            return $this->failure('WRITE_MODE_NOT_IMPLEMENTED');
+        }
+
+        $credentials = $this->credentials($mainCustomer);
+        if ($credentials === null) return $this->failure('MAIN_CREDENTIALS_INVALID');
+        $targetExpiration = $this->validDate($mainCustomer['data_de_vencimento'] ?? null);
+        if ($targetExpiration === null) return $this->failure('MAIN_EXPIRATION_INVALID');
+
+        $context = $this->eventContext($eventContext);
+        if ($context === null) return $this->failure('EVENT_CONTEXT_INVALID');
+
+        $reservation = $this->events->reserveConfirmedEvent([
+            'event_key'=>$context['event_key'],
+            'source_sequence'=>$context['source_sequence'],
+            'occurred_at'=>$context['occurred_at'],
+            'target_expiration'=>$targetExpiration,
+            'mode'=>self::MODE_SIMULATE,
+        ]);
+        $reservationState = $reservation['state'] ?? '';
+        if ($reservationState === 'duplicate') return $this->conflict('EVENT_DUPLICATE');
+        if ($reservationState === 'stale') return $this->conflict('EVENT_STALE');
+        if ($reservationState !== 'reserved') return $this->failure('EVENT_RESERVATION_FAILED');
+
+        try {
+            $systems = $this->query->findByExactCredentials($credentials['usuario'], $credentials['senha']);
+            $results = [];
+            foreach ($systems as $system) {
+                $results[] = $this->simulateSystem(
+                    $system,
+                    $targetExpiration,
+                    $context['source_sequence'],
+                    $context['occurred_at'],
+                );
+            }
+            $status = $results === [] ? 'sem_correspondencia' : 'simulado';
+            $plan = [
+                'status'=>$status,
+                'mode'=>self::MODE_SIMULATE,
+                'target_expiration'=>$targetExpiration,
+                'matched_count'=>count($results),
+                'results'=>$results,
+                'writes_executed'=>0,
+            ];
+            $this->events->recordSimulation($context['event_key'], $plan);
+            return $plan;
+        } catch (Throwable) {
+            return $this->failure('SIMULATION_FAILED');
+        }
+    }
+
+    /**
+     * Loads the sanitized plan of a previously confirmed event. A future
+     * writer must revalidate each baseline token, exact credential binding and
+     * source precedence before applying it; this method performs no write.
+     *
+     * @return array<string, mixed>
+     */
+    public function prepareControlledApplication(string $eventKey): array
+    {
+        if (!$this->validEventKey($eventKey)) return $this->failure('EVENT_KEY_INVALID');
+        $plan = $this->events->loadConfirmedPlan($eventKey);
+        if ($plan === null) return $this->failure('CONFIRMED_EVENT_NOT_FOUND');
+        return ['status'=>'simulado','ready_for_controlled_application'=>true,'plan'=>$plan,'writes_executed'=>0];
+    }
+
+    /** @return array{usuario:string,senha:string}|null */
+    private function credentials(array $customer): ?array
+    {
+        $usuario = $this->filledString($customer['usuario'] ?? null);
+        $password = $this->filledString($customer['password'] ?? null);
+        $senha = $this->filledString($customer['senha'] ?? null);
+        if ($usuario === null || ($password === null && $senha === null)) return null;
+        if ($password !== null && $senha !== null && !hash_equals($password, $senha)) return null;
+        return ['usuario'=>$usuario,'senha'=>$password ?? $senha];
+    }
+
+    /** @return array{event_key:string,source_sequence:int,occurred_at:string}|null */
+    private function eventContext(array $context): ?array
+    {
+        $eventKey = $context['event_key'] ?? null;
+        $sequence = filter_var($context['source_sequence'] ?? null, FILTER_VALIDATE_INT, ['options'=>['min_range'=>1]]);
+        $occurredAt = $context['occurred_at'] ?? null;
+        if (!is_string($eventKey) || !$this->validEventKey($eventKey) || $sequence === false || !is_string($occurredAt)) return null;
+        if (!$this->validTimestamp($occurredAt)) return null;
+        return ['event_key'=>$eventKey,'source_sequence'=>(int)$sequence,'occurred_at'=>$occurredAt];
+    }
+
+    /** @param array<string, mixed> $system @return array<string, mixed> */
+    private function simulateSystem(array $system, string $target, int $sourceSequence, string $occurredAt): array
+    {
+        $systemId = $this->positiveId($system['sistema_id'] ?? null);
+        $customerId = $this->positiveId($system['cliente_id'] ?? null);
+        $baseline = $this->validDate($system['vencimento'] ?? null, true);
+        $baselineToken = $system['baseline_token'] ?? null;
+        if ($systemId === null || $customerId === null || $baselineToken === null || !is_string($baselineToken) || trim($baselineToken) === '') {
+            return ['status'=>'falha','code'=>'SYSTEM_BASELINE_INVALID'];
+        }
+
+        $result = [
+            'sistema_id'=>$systemId,
+            'cliente_id'=>$customerId,
+            'baseline_expiration'=>$baseline,
+            'baseline_token'=>$baselineToken,
+            'target_expiration'=>$target,
+        ];
+        $lastSequence = $this->positiveId($system['last_topgestor_sequence'] ?? null);
+        if ($lastSequence !== null && $lastSequence > $sourceSequence) {
+            return $result + ['status'=>'conflito','code'=>'NEWER_TOPGESTOR_EVENT_PRECEDES'];
+        }
+
+        $changedAt = $system['changed_at'] ?? null;
+        $changeSource = $system['change_source'] ?? null;
+        if (is_string($changedAt) && $this->validTimestamp($changedAt)
+            && new DateTimeImmutable($changedAt) > new DateTimeImmutable($occurredAt)
+            && in_array($changeSource, ['manual','automatic'], true)) {
+            return $result + ['status'=>'conflito','code'=>'LATER_LOCAL_CHANGE_PRECEDES'];
+        }
+        if ($baseline === $target) return $result + ['status'=>'sem_alteracao'];
+        if ($baseline !== null && $baseline > $target) return $result + ['status'=>'preservado_mais_recente'];
+        return $result + ['status'=>'simulado'];
+    }
+
+    private function filledString(mixed $value): ?string
+    {
+        return is_string($value) && trim($value) !== '' ? $value : null;
+    }
+
+    private function positiveId(mixed $value): ?int
+    {
+        $validated = filter_var($value, FILTER_VALIDATE_INT, ['options'=>['min_range'=>1]]);
+        return $validated === false ? null : (int)$validated;
+    }
+
+    private function validDate(mixed $value, bool $nullable = false): ?string
+    {
+        if ($nullable && $value === null) return null;
+        if (!is_string($value)) return null;
+        $date = DateTimeImmutable::createFromFormat('!Y-m-d', $value);
+        $errors = DateTimeImmutable::getLastErrors();
+        if ($date === false || ($errors !== false && ($errors['warning_count'] > 0 || $errors['error_count'] > 0))) return null;
+        return $date->format('Y-m-d') === $value ? $value : null;
+    }
+
+    private function validTimestamp(string $value): bool
+    {
+        try { new DateTimeImmutable($value); return preg_match('/T/', $value) === 1; }
+        catch (Throwable) { return false; }
+    }
+
+    private function validEventKey(string $value): bool
+    {
+        return preg_match('/\A[a-f0-9]{64}\z/', $value) === 1;
+    }
+
+    /** @return array{status:string,code:string,writes_executed:int} */
+    private function failure(string $code): array
+    {
+        return ['status'=>'falha','code'=>$code,'writes_executed'=>0];
+    }
+
+    /** @return array{status:string,code:string,writes_executed:int} */
+    private function conflict(string $code): array
+    {
+        return ['status'=>'conflito','code'=>$code,'writes_executed'=>0];
+    }
+}
+
+final class TopGestorRestrictedPdoFactory
+{
+    public static function connect(string $databaseUrl): PDO
+    {
+        $parts = parse_url($databaseUrl);
+        if (!is_array($parts) || !in_array(($parts['scheme'] ?? ''), ['postgres','postgresql'], true)) throw new InvalidArgumentException('DATABASE_URL_INVALID');
+        foreach (['host','path','user','pass'] as $required) if (!isset($parts[$required]) || $parts[$required] === '') throw new InvalidArgumentException('DATABASE_URL_INVALID');
+        $dsn = sprintf('pgsql:host=%s;port=%d;dbname=%s;sslmode=require', $parts['host'], (int)($parts['port'] ?? 5432), ltrim((string)$parts['path'],'/'));
+        $pdo = new PDO($dsn, rawurldecode((string)$parts['user']), rawurldecode((string)$parts['pass']), [
+            PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION,
+            PDO::ATTR_DEFAULT_FETCH_MODE=>PDO::FETCH_ASSOC,
+            PDO::ATTR_EMULATE_PREPARES=>false,
+        ]);
+        $pdo->exec('SET search_path TO pg_catalog, public');
+        return $pdo;
+    }
+}
+
+final class TopGestorPdoWebhookProcessor implements TopGestorWebhookPersistenceProcessor
+{
+    /** @param array<string,mixed> $pilot */
+    public function __construct(
+        private readonly PDO $pdo,
+        private readonly string $credentialHmacKey,
+        private readonly array $pilot = [],
+    ) {
+        if (strlen($credentialHmacKey) < 32) throw new InvalidArgumentException('CREDENTIAL_HMAC_KEY_INVALID');
+    }
+
+    public function process(array $mainCustomer, array $eventContext, string $mode = 'simulate'): array
+    {
+        if (!in_array($mode, ['simulate','write'], true)) return $this->failure('PERSISTENCE_MODE_INVALID');
+        $credentials = $this->credentials($mainCustomer);
+        $expiration = $this->date($mainCustomer['data_de_vencimento'] ?? null);
+        $deliveryHmac = $eventContext['event_key'] ?? null;
+        $customerId = filter_var($eventContext['customer_id'] ?? null, FILTER_VALIDATE_INT, ['options'=>['min_range'=>1]]);
+        if ($credentials === null || $expiration === null || !is_string($deliveryHmac)
+            || preg_match('/\A[a-f0-9]{64}\z/', $deliveryHmac) !== 1 || $customerId === false) return $this->failure('PERSISTENCE_INPUT_INVALID');
+        if ($mode === 'write' && !$this->pilotIsComplete($expiration)) return $this->failure('WRITE_PILOT_NOT_AUTHORIZED');
+        $credentialHmac = hash_hmac('sha256', $credentials['usuario']."\0".$credentials['senha'], $this->credentialHmacKey);
+        $occurredAt = is_string($eventContext['occurred_at'] ?? null) ? $eventContext['occurred_at'] : null;
+        $trustedOrder = ($eventContext['ordering_trusted'] ?? false) === true && $occurredAt !== null;
+
+        $this->pdo->beginTransaction();
+        try {
+            $eventId = $this->reserveEvent($deliveryHmac,$credentialHmac,(int)$customerId,$expiration,$occurredAt,$trustedOrder,$mode);
+            if ($eventId === null) { $this->pdo->rollBack(); return ['status'=>'conflito','code'=>'EVENT_DUPLICATE','writes_executed'=>0]; }
+            if (!$this->orderAccepted($eventId,$credentialHmac,$occurredAt,$trustedOrder)) {
+                $this->finishEvent($eventId,'conflito',0,0,1,'EVENT_ORDER_UNPROVEN');
+                $this->pdo->commit(); return ['status'=>'conflito','code'=>'EVENT_ORDER_UNPROVEN','writes_executed'=>0];
+            }
+            $systems = $this->matchingSystems($credentials['usuario'],$credentials['senha']);
+            $results=[];$writes=0;$conflicts=0;
+            if ($mode==='write') $this->pdo->exec("SET LOCAL topmaster.vencimento_origem = 'topgestor'");
+            foreach ($systems as $system) {
+                $result=$this->classify($system,$expiration);
+                if ($mode==='write' && (int)$system['sistema_id']===(int)$this->pilot['sistema_id']) {
+                    $result=$this->applyPilot($system,$credentials,$expiration);
+                    if ($result['resultado']==='atualizado') $writes++; else if ($result['resultado']==='conflito') $conflicts++;
+                }
+                $this->insertResult($eventId,$system,$expiration,$result);
+                $results[]=['sistema_id'=>(int)$system['sistema_id'],'cliente_id'=>(int)$system['cliente_id'],'status'=>$result['resultado']];
+            }
+            $status=$systems===[]?'sem_correspondencia':($mode==='simulate'?'simulado':($conflicts>0?'conflito':'aplicado'));
+            $this->finishEvent($eventId,$status,count($systems),$writes,$conflicts,null);
+            $this->pdo->commit();
+            return ['status'=>$status,'matched_count'=>count($systems),'results'=>$results,'writes_executed'=>$writes];
+        } catch (Throwable) {
+            if ($this->pdo->inTransaction()) $this->pdo->rollBack();
+            return $this->failure('PERSISTENCE_TRANSACTION_FAILED');
+        }
+    }
+
+    /** Reuses a persisted simulation after a fresh read-only REST confirmation. @return array<string,mixed> */
+    public function recoverConfirmedSimulation(string $deliveryHmac, array $mainCustomer): array
+    {
+        $credentials=$this->credentials($mainCustomer);$expiration=$this->date($mainCustomer['data_de_vencimento']??null);
+        if ($credentials===null||$expiration===null||preg_match('/\A[a-f0-9]{64}\z/',$deliveryHmac)!==1||!$this->pilotIsComplete($expiration)) return $this->failure('RECOVERY_INPUT_INVALID');
+        $binding=hash_hmac('sha256',$credentials['usuario']."\0".$credentials['senha'],$this->credentialHmacKey);
+        $this->pdo->beginTransaction();
+        try {
+            $stmt=$this->pdo->prepare("SELECT id,credential_hmac,vencimento_confirmado::text,status FROM topgestor_webhook_eventos WHERE delivery_hmac=:delivery FOR UPDATE");
+            $stmt->execute(['delivery'=>$deliveryHmac]);$event=$stmt->fetch();
+            if (!is_array($event)||$event['status']!=='simulado'||!hash_equals((string)$event['credential_hmac'],$binding)||$event['vencimento_confirmado']!==$expiration) throw new RuntimeException('RECOVERY_CONFLICT');
+            $targets=$this->pdo->prepare('SELECT r.*,s.usuario,s.senha,v.versao versao_atual,v.vencimento::text vencimento_atual FROM topgestor_webhook_resultados r JOIN sistemas s ON s.id=r.sistema_id JOIN topmaster_sistema_vencimento_versoes v ON v.sistema_id=s.id WHERE r.evento_id=:evento FOR UPDATE OF s,v');
+            $targets->execute(['evento'=>(int)$event['id']]);$targetRows=$targets->fetchAll();$writes=0;
+            $this->pdo->exec("SET LOCAL topmaster.vencimento_origem = 'topgestor'");
+            foreach($targetRows as $target){if((int)$target['sistema_id']!==(int)$this->pilot['sistema_id'])continue;$target['vencimento']=$target['baseline_vencimento'];$result=$this->applyPilot($target,$credentials,$expiration);if($result['resultado']==='atualizado')$writes++;$updateResult=$this->pdo->prepare('UPDATE topgestor_webhook_resultados SET resultado=:resultado,versao_resultante=:versao,aplicado_em=CASE WHEN :resultado2=\'atualizado\' THEN clock_timestamp() ELSE NULL END WHERE evento_id=:evento AND sistema_id=:sistema');$updateResult->execute(['resultado'=>$result['resultado'],'versao'=>$result['versao_resultante'],'resultado2'=>$result['resultado'],'evento'=>(int)$event['id'],'sistema'=>(int)$target['sistema_id']]);}
+            $this->finishEvent((int)$event['id'],$writes===1?'aplicado':'conflito',count($targetRows),$writes,$writes===1?0:1,$writes===1?null:'RECOVERY_BASELINE_CONFLICT');
+            $this->pdo->commit();return ['status'=>$writes===1?'aplicado':'conflito','writes_executed'=>$writes];
+        } catch(Throwable){if($this->pdo->inTransaction())$this->pdo->rollBack();return $this->failure('RECOVERY_CONFLICT');}
+    }
+
+    private function reserveEvent(string $delivery,string $binding,int $customer,string $expiration,?string $occurred,bool $trusted,string $mode): ?int
+    {$s=$this->pdo->prepare("INSERT INTO topgestor_webhook_eventos(delivery_hmac,credential_hmac,evento,topgestor_customer_id,vencimento_confirmado,ocorrido_em,ordenacao_confiavel,modo) VALUES(:d,:c,'customer.renewed',:customer,:v,:o,:t,:m) ON CONFLICT(delivery_hmac) DO NOTHING RETURNING id");$s->execute(['d'=>$delivery,'c'=>$binding,'customer'=>$customer,'v'=>$expiration,'o'=>$occurred,'t'=>$trusted,'m'=>$mode]);$id=$s->fetchColumn();return $id===false?null:(int)$id;}
+    private function orderAccepted(int $id,string $binding,?string $occurred,bool $trusted): bool
+    {if(!$trusted)return !$this->hasPriorApplied($id,$binding);$s=$this->pdo->prepare("SELECT 1 FROM topgestor_webhook_eventos WHERE id<>:id AND credential_hmac=:c AND status='aplicado' AND (ordenacao_confiavel=FALSE OR ocorrido_em>=:o) LIMIT 1");$s->execute(['id'=>$id,'c'=>$binding,'o'=>$occurred]);return $s->fetchColumn()===false;}
+    private function hasPriorApplied(int $id,string $binding): bool{$s=$this->pdo->prepare("SELECT 1 FROM topgestor_webhook_eventos WHERE id<>:id AND credential_hmac=:c AND status='aplicado' LIMIT 1");$s->execute(['id'=>$id,'c'=>$binding]);return $s->fetchColumn()!==false;}
+    private function matchingSystems(string $u,string $p): array{$s=$this->pdo->prepare('SELECT s.id sistema_id,s.cliente_id,s.vencimento::text,v.versao baseline_versao,v.vencimento::text baseline_vencimento FROM sistemas s JOIN topmaster_sistema_vencimento_versoes v ON v.sistema_id=s.id WHERE s.usuario=:u AND s.senha=:p ORDER BY s.id FOR UPDATE OF s,v');$s->execute(['u'=>$u,'p'=>$p]);return $s->fetchAll();}
+    private function classify(array $s,string $target): array{$current=$s['vencimento'];return ['resultado'=>$current===$target?'sem_alteracao':($current!==null&&$current>$target?'preservado_mais_recente':'simulado'),'versao_resultante'=>null];}
+    private function applyPilot(array $s,array $credentials,string $target): array
+    {if((int)$s['cliente_id']!==(int)$this->pilot['cliente_id']||$s['vencimento']!==$this->pilot['observed_expiration']||$target!==$this->pilot['confirmed_expiration'])return ['resultado'=>'conflito','versao_resultante'=>null];$q=$this->pdo->prepare('UPDATE sistemas SET vencimento=:target WHERE id=:id AND cliente_id=:client AND usuario=:u AND senha=:p AND vencimento IS NOT DISTINCT FROM :observed AND EXISTS(SELECT 1 FROM topmaster_sistema_vencimento_versoes v WHERE v.sistema_id=sistemas.id AND v.versao=:version AND v.vencimento IS NOT DISTINCT FROM :observed)');$q->execute(['target'=>$target,'id'=>(int)$s['sistema_id'],'client'=>(int)$s['cliente_id'],'u'=>$credentials['usuario'],'p'=>$credentials['senha'],'observed'=>$s['vencimento'],'version'=>(int)($s['baseline_versao']??$s['versao_atual']??0)]);if($q->rowCount()!==1)return ['resultado'=>'conflito','versao_resultante'=>null];$v=$this->pdo->prepare('SELECT versao FROM topmaster_sistema_vencimento_versoes WHERE sistema_id=:id');$v->execute(['id'=>(int)$s['sistema_id']]);return ['resultado'=>'atualizado','versao_resultante'=>(int)$v->fetchColumn()];}
+    private function insertResult(int $eventId,array $s,string $target,array $result): void{$q=$this->pdo->prepare('INSERT INTO topgestor_webhook_resultados(evento_id,sistema_id,cliente_id,baseline_versao,baseline_vencimento,vencimento_confirmado,versao_resultante,resultado,aplicado_em) VALUES(:e,:s,:c,:bv,:bd,:v,:rv,:r,CASE WHEN :r2=\'atualizado\' THEN clock_timestamp() ELSE NULL END)');$q->execute(['e'=>$eventId,'s'=>(int)$s['sistema_id'],'c'=>(int)$s['cliente_id'],'bv'=>(int)$s['baseline_versao'],'bd'=>$s['baseline_vencimento'],'v'=>$target,'rv'=>$result['versao_resultante'],'r'=>$result['resultado'],'r2'=>$result['resultado']]);}
+    private function finishEvent(int $id,string $status,int $matched,int $updated,int $conflicts,?string $code): void{$q=$this->pdo->prepare('UPDATE topgestor_webhook_eventos SET status=:s,total_correspondencias=:m,total_atualizados=:u,total_conflitos=:c,codigo_falha=:f,atualizado_em=clock_timestamp() WHERE id=:id');$q->execute(['s'=>$status,'m'=>$matched,'u'=>$updated,'c'=>$conflicts,'f'=>$code,'id'=>$id]);}
+    private function pilotIsComplete(string $target): bool{return filter_var($this->pilot['sistema_id']??null,FILTER_VALIDATE_INT,['options'=>['min_range'=>1]])!==false&&filter_var($this->pilot['cliente_id']??null,FILTER_VALIDATE_INT,['options'=>['min_range'=>1]])!==false&&$this->date($this->pilot['observed_expiration']??null)!==null&&($this->pilot['confirmed_expiration']??null)===$target;}
+    private function credentials(array $c): ?array{$u=$c['usuario']??null;$p=$c['password']??($c['senha']??null);return is_string($u)&&trim($u)!==''&&is_string($p)&&trim($p)!==''?['usuario'=>$u,'senha'=>$p]:null;}
+    private function date(mixed $v): ?string{if(!is_string($v))return null;$d=DateTimeImmutable::createFromFormat('!Y-m-d',$v);return $d!==false&&$d->format('Y-m-d')===$v?$v:null;}
+    private function failure(string $code): array{return ['status'=>'falha','code'=>$code,'writes_executed'=>0];}
+}

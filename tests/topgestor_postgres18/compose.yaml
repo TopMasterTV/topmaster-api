@@ -1,0 +1,25 @@
+services:
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_DB: topmaster_vencimento_versoes_test
+      POSTGRES_USER: topmaster_test
+      POSTGRES_HOST_AUTH_METHOD: trust
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U topmaster_test -d topmaster_vencimento_versoes_test"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    tmpfs:
+      - /var/lib/postgresql/data
+
+  tests:
+    build:
+      context: ../..
+      dockerfile: tests/topgestor_postgres18/Dockerfile
+    environment:
+      DATABASE_URL: postgresql://topmaster_test@postgres:5432/topmaster_vencimento_versoes_test
+      TOPGESTOR_TEST_ISOLATED: "1"
+    depends_on:
+      postgres:
+        condition: service_healthy

@@ -322,6 +322,9 @@ final class TopGestorWebhookProbe
         private readonly ?string $baselineExpiration = null,
         ?Closure $logger = null,
         private readonly ?TopGestorRenewalCapture $renewalCapture = null,
+        private readonly ?TopGestorWebhookPersistenceProcessor $persistenceProcessor = null,
+        private readonly string $persistenceMode = 'simulate',
+        private readonly ?string $persistenceEventHmacKey = null,
     ) {
         if (strlen($this->webhookSecret) < 32) throw new InvalidArgumentException('WEBHOOK_SECRET_INVALID');
         if ($this->renewalCapture !== null && $this->renewalCapture->usesKey($this->webhookSecret)) {
@@ -388,17 +391,28 @@ final class TopGestorWebhookProbe
             if ($productId !== $this->expectedProductId || $productName !== $this->expectedProductName) throw new RuntimeException('MAIN_PRODUCT_NOT_GP');
             if ($expiration === null) throw new RuntimeException('MAIN_EXPIRATION_INVALID');
             $changed = $this->baselineExpiration !== null ? $expiration !== $this->baselineExpiration : null;
+            $persistenceResult = null;
+            if ($this->persistenceProcessor !== null) {
+                if ($this->persistenceEventHmacKey === null || strlen($this->persistenceEventHmacKey) < 32) throw new RuntimeException('PERSISTENCE_EVENT_KEY_INVALID');
+                $persistenceResult = $this->persistenceProcessor->process($customer, [
+                    'event_key'=>hash_hmac('sha256',$deliveryId,$this->persistenceEventHmacKey),
+                    'customer_id'=>(int)self::ALLOWED_CUSTOMER_ID,
+                    'occurred_at'=>null,
+                    'ordering_trusted'=>false,
+                ], $this->persistenceMode);
+                if (($persistenceResult['status']??'falha') === 'falha') throw new RuntimeException('PERSISTENCE_PROCESSING_FAILED');
+            }
             if ($this->renewalCapture !== null) {
                 $comparison = $this->baselineExpiration === null ? null : ($expiration <=> $this->baselineExpiration);
                 ($this->logger)($safeLog + ['result'=>'renewal_capture_confirmed','capture'=>$captureMetadata,
                     'rest_updated_at'=>$this->renewalCapture->describeTemporalValue($updatedAt),
                     'expiration_vs_baseline'=>$comparison === null ? null : ($comparison === 0 ? 'equal' : ($comparison < 0 ? 'before' : 'after')),
-                    'main_access_indicators'=>$mainAccessIndicators,
+                    'main_access_indicators'=>$mainAccessIndicators,'persistence'=>$persistenceResult,
                     'database_accessed'=>false]);
                 return ['status'=>200,'body'=>['accepted'=>false,'authenticated'=>true,'processed'=>false,
                     'code'=>'RENEWAL_CAPTURE_CONFIRMED','request_id'=>$requestId,'database_accessed'=>false]];
             }
-            ($this->logger)($safeLog + ['result'=>'probe_confirmed','main_product_id_hash'=>$this->safeHash($productId),
+            ($this->logger)($safeLog + ['result'=>'probe_confirmed','main_product_id_hash'=>$this->safeHash($productId),'persistence'=>$persistenceResult,
                 'main_product_name'=>$productName,'main_expiration'=>$expiration,'source_updated_at_present'=>$updatedAt !== null,
                 'baseline_present'=>$this->baselineExpiration !== null,'expiration_changed_from_baseline'=>$changed,'database_accessed'=>false]);
             return ['status'=>200,'body'=>['accepted'=>true,'code'=>'PROBE_CONFIRMED','request_id'=>$requestId,

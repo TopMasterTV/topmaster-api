@@ -26,14 +26,15 @@ function ok(bool $condition, string $message): void
 function fixture(string $productId = '4409', string $productName = 'Sistema GP'): array
 {
     return ['success'=>true,'data'=>[
-        'id'=>143528,'name'=>'PERSONAL_FIXTURE','usuario'=>'USER_FIXTURE','password'=>'PASSWORD_FIXTURE',
+        'id'=>(int) TopGestorWebhookProbe::ALLOWED_CUSTOMER_ID,'name'=>'PERSONAL_FIXTURE','usuario'=>'USER_FIXTURE','password'=>'PASSWORD_FIXTURE',
         'product'=>['id'=>(int)$productId,'name'=>$productName], 'product_name'=>$productName,
         'data_de_vencimento'=>'2027-02-25','updated_at'=>'2026-11-26T12:34:56Z','accesses'=>[],
     ]];
 }
 
-function signed(string $secret, int $customer = 143528, string $delivery = 'delivery-1', string $event = 'customer.renewed'): array
+function signed(string $secret, ?int $customer = null, string $delivery = 'delivery-1', string $event = 'customer.renewed'): array
 {
+    $customer ??= (int) TopGestorWebhookProbe::ALLOWED_CUSTOMER_ID;
     $body = json_encode(['event'=>$event,'delivery_id'=>$delivery,'customer'=>['id'=>$customer]], JSON_UNESCAPED_SLASHES);
     if (!is_string($body)) throw new RuntimeException('FIXTURE_INVALID');
     return ['body'=>$body,'signature'=>'sha256=' . hash_hmac('sha256', $body, $secret)];
@@ -135,7 +136,7 @@ ok($sameKeyRejected,'chave de correlacao igual ao segredo HMAC rejeitada');
 cleanup($sameKeyDirectory);
 $captureBody=json_encode([
     'event'=>'customer.renewed','delivery_id'=>'delivery_capture_opaque_001','customer'=>[
-        'id'=>143528,'name'=>'PERSONAL_CAPTURE_FIXTURE','email'=>'private@example.invalid',
+        'id'=>(int) TopGestorWebhookProbe::ALLOWED_CUSTOMER_ID,'name'=>'PERSONAL_CAPTURE_FIXTURE','email'=>'private@example.invalid',
     ],
     'renewal'=>[
         'id'=>'renewal_capture_opaque_001','created_at'=>'2026-11-27T12:00:00Z',
@@ -196,7 +197,7 @@ $indicatorCases[]=['senha',$senhaCaptureFixture,true,true,false,false,true,true,
 $invalidDateFixture=fixture();$invalidDateFixture['data']['data_de_vencimento']='2027-02-30';
 $indicatorCases[]=['invalid-date',$invalidDateFixture,true,true,true,true,false,false,false,false,502];
 foreach($indicatorCases as [$caseName,$caseFixture,$usuarioPresent,$usuarioFilled,$passwordPresent,$passwordFilled,$senhaPresent,$senhaFilled,$dateValid,$sameObject,$expectedStatus]){
-    $caseEvent=signed($secret,143528,'indicator-'.$caseName);
+    $caseEvent=signed($secret,(int) TopGestorWebhookProbe::ALLOWED_CUSTOMER_ID,'indicator-'.$caseName);
     $caseHeaders=$jsonHeaders+['X-Hub-Signature-256'=>$caseEvent['signature']];
     $dir=directory('indicator-'.$caseName);$logs=[];$api=new FakeProbeApi($caseFixture);$service=probe($api,$dir,$secret,$logs,$capture);
     $result=$service->handle('POST','/webhooks/top-gestor',$caseHeaders,$caseEvent['body']);$indicatorLog=$logs[0]??[];
@@ -227,7 +228,7 @@ ok($result['status']===403&&$api->calls===0,'captura rejeita cliente diferente s
 ok(!array_key_exists('main_access_indicators',$logs[0]??[]),'cliente diferente nao gera indicadores REST');
 ok(!array_key_exists('capture',$logs[0]??[]),'cliente diferente nao gera estrutura de captura');cleanup($dir);
 
-$otherCapture=signed($secret,143528,'test-delivery','webhook.test');
+$otherCapture=signed($secret,(int) TopGestorWebhookProbe::ALLOWED_CUSTOMER_ID,'test-delivery','webhook.test');
 $dir=directory('capture-other');$logs=[];$api=new FakeProbeApi(fixture());$service=probe($api,$dir,$secret,$logs,$capture);
 $result=$service->handle('POST','/webhooks/top-gestor',$jsonHeaders+['X-Hub-Signature-256'=>$otherCapture['signature']],$otherCapture['body']);
 ok($result['status']===202&&($result['body']['code']??'')==='EVENT_IGNORED','webhook.test preserva HTTP 202');
@@ -273,12 +274,12 @@ $result=$service->handle('POST','/webhooks/top-gestor',$jsonHeaders+['X-Hub-Sign
 ok($result['status']===403,'cliente diferente rejeitado');ok($api->calls===0,'cliente diferente nao consulta API');cleanup($dir);
 
 // Other event.
-$dir=directory('event');$logs=[];$api=new FakeProbeApi(fixture());$service=probe($api,$dir,$secret,$logs);$other=signed($secret,143528,'other','renewal.panel_succeeded');
+$dir=directory('event');$logs=[];$api=new FakeProbeApi(fixture());$service=probe($api,$dir,$secret,$logs);$other=signed($secret,(int) TopGestorWebhookProbe::ALLOWED_CUSTOMER_ID,'other','renewal.panel_succeeded');
 $result=$service->handle('POST','/webhooks/top-gestor',$jsonHeaders+['X-Hub-Signature-256'=>$other['signature']],$other['body']);
 ok($result['status']===202,'evento diferente ignorado');ok($api->calls===0,'evento diferente nao consulta API');cleanup($dir);
 
 // Main product mismatch.
-$dir=directory('product');$logs=[];$api=new FakeProbeApi(fixture('9999','Sistema OUTRO'));$service=probe($api,$dir,$secret,$logs);$product=signed($secret,143528,'product');
+$dir=directory('product');$logs=[];$api=new FakeProbeApi(fixture('9999','Sistema OUTRO'));$service=probe($api,$dir,$secret,$logs);$product=signed($secret,(int) TopGestorWebhookProbe::ALLOWED_CUSTOMER_ID,'product');
 $result=$service->handle('POST','/webhooks/top-gestor',$jsonHeaders+['X-Hub-Signature-256'=>$product['signature']],$product['body']);
 ok($result['status']===502,'produto principal nao GP rejeitado');ok($api->calls===1,'produto validado pela REST');cleanup($dir);
 

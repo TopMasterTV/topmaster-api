@@ -308,7 +308,7 @@ final class TopGestorProbeDeliveryGuard
 final class TopGestorWebhookProbe
 {
     public const EVENT = 'customer.renewed';
-    public const ALLOWED_CUSTOMER_ID = '143528';
+    public const ALLOWED_CUSTOMER_ID = '143502';
     private const MAX_BODY_BYTES = 65536;
     /** @var Closure(array<string, mixed>):void */
     private readonly Closure $logger;

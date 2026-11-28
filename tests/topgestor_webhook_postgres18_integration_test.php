@@ -10,6 +10,25 @@ function topgestorPgOk(bool $condition, string $message): void
     fwrite(STDOUT, 'OK: '.$message.PHP_EOL);
 }
 
+/** @param array<string,mixed> $result */
+function topgestorPgResultOk(bool $condition, string $message, array $result): void
+{
+    if (!$condition) {
+        $safe = [
+            'status'=>$result['status'] ?? null,
+            'code'=>$result['code'] ?? null,
+            'matched_count'=>$result['matched_count'] ?? null,
+            'writes_executed'=>$result['writes_executed'] ?? null,
+            'matched_system_ids'=>array_values(array_map(
+                static fn (array $row): int => (int)($row['sistema_id'] ?? 0),
+                is_array($result['results'] ?? null) ? $result['results'] : []
+            )),
+        ];
+        throw new RuntimeException('FALHA: '.$message.'; diagnostico='.json_encode($safe, JSON_UNESCAPED_SLASHES));
+    }
+    fwrite(STDOUT, 'OK: '.$message.PHP_EOL);
+}
+
 $url=getenv('DATABASE_URL');
 if(getenv('TOPGESTOR_TEST_ISOLATED')!=='1'||!is_string($url)||$url==='')throw new RuntimeException('DATABASE_URL isolada obrigatoria');
 $parts=parse_url($url);$host=(string)($parts['host']??'');$database=ltrim((string)($parts['path']??''),'/');
@@ -48,7 +67,12 @@ $context=['event_key'=>hash('sha256','delivery-simulate'),'customer_id'=>143502,
 $pdo->exec('SET ROLE topgestor_test_restricted');
 $simulation=$processor->process($main,$context);
 $pdo->exec('RESET ROLE');
-topgestorPgOk($simulation['status']==='simulado'&&$simulation['matched_count']===2&&$simulation['writes_executed']===0,'simulate encontra credenciais exatas em clientes diferentes sem escrever');
+topgestorPgResultOk($simulation['status']==='simulado'&&$simulation['matched_count']===2&&$simulation['writes_executed']===0,'simulate encontra credenciais exatas em clientes diferentes sem escrever',$simulation);
+$simulatedSystemIds=array_column($simulation['results']??[],'sistema_id');sort($simulatedSystemIds);
+topgestorPgResultOk($simulatedSystemIds===[753,900],'simulate retorna somente os dois sistemas com usuario e senha exatos',$simulation);
+$historyCount=$pdo->prepare('SELECT COUNT(*) FROM topgestor_webhook_resultados WHERE evento_id=(SELECT id FROM topgestor_webhook_eventos WHERE delivery_hmac=:delivery)');
+$historyCount->execute(['delivery'=>$context['event_key']]);
+topgestorPgOk((int)$historyCount->fetchColumn()===2,'historico registra uma linha sanitizada por correspondencia exata');
 $dates=$pdo->query('SELECT id,vencimento::text,marcador FROM sistemas ORDER BY id')->fetchAll();
 topgestorPgOk($dates[0]['vencimento']==='2026-11-30'&&$dates[1]['vencimento']==='2026-11-30'&&$dates[1]['marcador']==='nao-alterar','simulate e correspondencia exata preservam todos os vencimentos');
 $duplicate=$processor->process($main,$context);

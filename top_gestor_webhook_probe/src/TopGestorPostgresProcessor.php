@@ -269,33 +269,46 @@ final class TopGestorPdoWebhookProcessor implements TopGestorWebhookPersistenceP
         $occurredAt = is_string($eventContext['occurred_at'] ?? null) ? $eventContext['occurred_at'] : null;
         $trustedOrder = ($eventContext['ordering_trusted'] ?? false) === true && $occurredAt !== null;
 
-        $this->pdo->beginTransaction();
+        $stage = 'begin_transaction';
         try {
+            $this->pdo->beginTransaction();
+            $stage = 'reserve_event';
             $eventId = $this->reserveEvent($deliveryHmac,$credentialHmac,(int)$customerId,$expiration,$occurredAt,$trustedOrder,$mode);
             if ($eventId === null) { $this->pdo->rollBack(); return ['status'=>'conflito','code'=>'EVENT_DUPLICATE','writes_executed'=>0]; }
+            $stage = 'order_check';
             if (!$this->orderAccepted($eventId,$credentialHmac,$occurredAt,$trustedOrder)) {
+                $stage = 'finish_unproven_order';
                 $this->finishEvent($eventId,'conflito',0,0,1,'EVENT_ORDER_UNPROVEN');
+                $stage = 'commit_unproven_order';
                 $this->pdo->commit(); return ['status'=>'conflito','code'=>'EVENT_ORDER_UNPROVEN','writes_executed'=>0];
             }
+            $stage = 'matching_systems';
             $systems = $this->matchingSystems($credentials['usuario'],$credentials['senha']);
             $results=[];$writes=0;$conflicts=0;
-            if ($mode==='write') $this->pdo->exec("SET LOCAL topmaster.vencimento_origem = 'topgestor'");
+            if ($mode==='write') {
+                $stage = 'set_write_origin';
+                $this->pdo->exec("SET LOCAL topmaster.vencimento_origem = 'topgestor'");
+            }
             foreach ($systems as $system) {
                 $result=$this->classify($system,$expiration);
                 if ($mode==='write' && (int)$system['sistema_id']===(int)$this->pilot['sistema_id']) {
+                    $stage = 'apply_pilot';
                     $result=$this->applyPilot($system,$credentials,$expiration);
                     if ($result['resultado']==='atualizado') $writes++; else if ($result['resultado']==='conflito') $conflicts++;
                 }
+                $stage = 'insert_result';
                 $this->insertResult($eventId,$system,$expiration,$result);
                 $results[]=['sistema_id'=>(int)$system['sistema_id'],'cliente_id'=>(int)$system['cliente_id'],'status'=>$result['resultado']];
             }
             $status=$systems===[]?'sem_correspondencia':($mode==='simulate'?'simulado':($conflicts>0?'conflito':'aplicado'));
+            $stage = 'finish_event';
             $this->finishEvent($eventId,$status,count($systems),$writes,$conflicts,null);
+            $stage = 'commit';
             $this->pdo->commit();
             return ['status'=>$status,'matched_count'=>count($systems),'results'=>$results,'writes_executed'=>$writes];
-        } catch (Throwable) {
+        } catch (Throwable $exception) {
             if ($this->pdo->inTransaction()) $this->pdo->rollBack();
-            return $this->failure('PERSISTENCE_TRANSACTION_FAILED');
+            return $this->transactionFailure('PERSISTENCE_TRANSACTION_FAILED',$stage,$exception);
         }
     }
 
@@ -305,18 +318,24 @@ final class TopGestorPdoWebhookProcessor implements TopGestorWebhookPersistenceP
         $credentials=$this->credentials($mainCustomer);$expiration=$this->date($mainCustomer['data_de_vencimento']??null);
         if ($credentials===null||$expiration===null||preg_match('/\A[a-f0-9]{64}\z/',$deliveryHmac)!==1||!$this->pilotIsComplete($expiration)) return $this->failure('RECOVERY_INPUT_INVALID');
         $binding=hash_hmac('sha256',$credentials['usuario']."\0".$credentials['senha'],$this->credentialHmacKey);
-        $this->pdo->beginTransaction();
+        $stage='begin_recovery_transaction';
         try {
+            $this->pdo->beginTransaction();
+            $stage='load_recovery_event';
             $stmt=$this->pdo->prepare("SELECT id,credential_hmac,vencimento_confirmado::text,status FROM topgestor_webhook_eventos WHERE delivery_hmac=:delivery FOR UPDATE");
             $stmt->execute(['delivery'=>$deliveryHmac]);$event=$stmt->fetch();
             if (!is_array($event)||$event['status']!=='simulado'||!hash_equals((string)$event['credential_hmac'],$binding)||$event['vencimento_confirmado']!==$expiration) throw new RuntimeException('RECOVERY_CONFLICT');
+            $stage='load_recovery_targets';
             $targets=$this->pdo->prepare('SELECT r.*,s.usuario,s.senha,v.versao versao_atual,v.vencimento::text vencimento_atual FROM topgestor_webhook_resultados r JOIN sistemas s ON s.id=r.sistema_id JOIN topmaster_sistema_vencimento_versoes v ON v.sistema_id=s.id WHERE r.evento_id=:evento FOR UPDATE OF s');
             $targets->execute(['evento'=>(int)$event['id']]);$targetRows=$targets->fetchAll();$writes=0;
+            $stage='set_recovery_origin';
             $this->pdo->exec("SET LOCAL topmaster.vencimento_origem = 'topgestor'");
-            foreach($targetRows as $target){if((int)$target['sistema_id']!==(int)$this->pilot['sistema_id'])continue;$target['vencimento']=$target['baseline_vencimento'];$result=$this->applyPilot($target,$credentials,$expiration);if($result['resultado']==='atualizado')$writes++;$updateResult=$this->pdo->prepare('UPDATE topgestor_webhook_resultados SET resultado=:resultado,versao_resultante=:versao,aplicado_em=CASE WHEN :resultado2=\'atualizado\' THEN clock_timestamp() ELSE NULL END WHERE evento_id=:evento AND sistema_id=:sistema');$updateResult->execute(['resultado'=>$result['resultado'],'versao'=>$result['versao_resultante'],'resultado2'=>$result['resultado'],'evento'=>(int)$event['id'],'sistema'=>(int)$target['sistema_id']]);}
+            foreach($targetRows as $target){if((int)$target['sistema_id']!==(int)$this->pilot['sistema_id'])continue;$target['vencimento']=$target['baseline_vencimento'];$stage='apply_recovery_pilot';$result=$this->applyPilot($target,$credentials,$expiration);if($result['resultado']==='atualizado')$writes++;$stage='update_recovery_result';$updateResult=$this->pdo->prepare('UPDATE topgestor_webhook_resultados SET resultado=:resultado,versao_resultante=:versao,aplicado_em=CASE WHEN :resultado2=\'atualizado\' THEN clock_timestamp() ELSE NULL END WHERE evento_id=:evento AND sistema_id=:sistema');$updateResult->execute(['resultado'=>$result['resultado'],'versao'=>$result['versao_resultante'],'resultado2'=>$result['resultado'],'evento'=>(int)$event['id'],'sistema'=>(int)$target['sistema_id']]);}
+            $stage='finish_recovery_event';
             $this->finishEvent((int)$event['id'],$writes===1?'aplicado':'conflito',count($targetRows),$writes,$writes===1?0:1,$writes===1?null:'RECOVERY_BASELINE_CONFLICT');
+            $stage='commit_recovery';
             $this->pdo->commit();return ['status'=>$writes===1?'aplicado':'conflito','writes_executed'=>$writes];
-        } catch(Throwable){if($this->pdo->inTransaction())$this->pdo->rollBack();return $this->failure('RECOVERY_CONFLICT');}
+        } catch(Throwable $exception){if($this->pdo->inTransaction())$this->pdo->rollBack();return $this->transactionFailure('RECOVERY_CONFLICT',$stage,$exception);}
     }
 
     private function reserveEvent(string $delivery,string $binding,int $customer,string $expiration,?string $occurred,bool $trusted,string $mode): ?int
@@ -334,4 +353,10 @@ final class TopGestorPdoWebhookProcessor implements TopGestorWebhookPersistenceP
     private function credentials(array $c): ?array{$u=$c['usuario']??null;$p=$c['password']??($c['senha']??null);return is_string($u)&&trim($u)!==''&&is_string($p)&&trim($p)!==''?['usuario'=>$u,'senha'=>$p]:null;}
     private function date(mixed $v): ?string{if(!is_string($v))return null;$d=DateTimeImmutable::createFromFormat('!Y-m-d',$v);return $d!==false&&$d->format('Y-m-d')===$v?$v:null;}
     private function failure(string $code): array{return ['status'=>'falha','code'=>$code,'writes_executed'=>0];}
+    private function transactionFailure(string $code,string $stage,Throwable $exception): array
+    {
+        $sqlState=$exception instanceof PDOException?(string)$exception->getCode():'';
+        return ['status'=>'falha','code'=>$code,'stage'=>$stage,
+            'sqlstate'=>preg_match('/\A[A-Z0-9]{5}\z/',$sqlState)===1?$sqlState:null,'writes_executed'=>0];
+    }
 }

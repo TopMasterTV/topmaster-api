@@ -17,6 +17,8 @@ function topgestorPgResultOk(bool $condition, string $message, array $result): v
         $safe = [
             'status'=>$result['status'] ?? null,
             'code'=>$result['code'] ?? null,
+            'stage'=>$result['stage'] ?? null,
+            'sqlstate'=>$result['sqlstate'] ?? null,
             'matched_count'=>$result['matched_count'] ?? null,
             'writes_executed'=>$result['writes_executed'] ?? null,
             'matched_system_ids'=>array_values(array_map(

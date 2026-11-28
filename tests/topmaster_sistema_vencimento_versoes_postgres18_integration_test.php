@@ -207,7 +207,7 @@ vencimentoVersaoOk(
 );
 
 $pdo->exec('DROP ROLE IF EXISTS topmaster_vencimento_limited_test');
-$pdo->exec("CREATE ROLE topmaster_vencimento_limited_test");
+$pdo->exec("CREATE ROLE topmaster_vencimento_limited_test NOLOGIN");
 $pdo->exec('GRANT topmaster_vencimento_limited_test TO SESSION_USER WITH INHERIT FALSE, SET TRUE');
 $pdo->exec('GRANT USAGE ON SCHEMA public TO topmaster_vencimento_limited_test');
 $pdo->exec('GRANT SELECT (id), UPDATE (vencimento) ON public.sistemas TO topmaster_vencimento_limited_test');
@@ -226,7 +226,8 @@ vencimentoVersaoOk(
     in_array($pdo->query("SELECT prosecdef FROM pg_proc WHERE oid='public.topmaster_registrar_versao_vencimento()'::regprocedure")->fetchColumn(), [true,1,'1','t'], true),
     'funcao do trigger permanece SECURITY DEFINER',
 );
-$pdo->exec('DROP OWNED BY topmaster_vencimento_limited_test');
+$pdo->exec('REVOKE SELECT (id), UPDATE (vencimento) ON public.sistemas FROM topmaster_vencimento_limited_test');
+$pdo->exec('REVOKE USAGE ON SCHEMA public FROM topmaster_vencimento_limited_test');
 $pdo->exec('DROP ROLE topmaster_vencimento_limited_test');
 
 fwrite(STDOUT, "TOPMASTER_VENCIMENTO_VERSOES_POSTGRES18_TEST_PASS\n");

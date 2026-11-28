@@ -32,6 +32,7 @@ topgestorPgOk((int)$pdo->query("SELECT COUNT(*) FROM information_schema.role_tab
 $pdo->exec(<<<'SQL'
 DROP ROLE IF EXISTS topgestor_test_restricted;
 CREATE ROLE topgestor_test_restricted NOLOGIN;
+GRANT topgestor_test_restricted TO SESSION_USER WITH INHERIT FALSE, SET TRUE;
 GRANT USAGE ON SCHEMA public TO topgestor_test_restricted;
 GRANT SELECT (id,cliente_id,usuario,senha,vencimento), UPDATE (vencimento) ON public.sistemas TO topgestor_test_restricted;
 GRANT SELECT ON public.topmaster_sistema_vencimento_versoes TO topgestor_test_restricted;
@@ -73,5 +74,14 @@ topgestorPgOk($abaRecovery['status']==='conflito'&&$abaRecovery['writes_executed
 $serialized=json_encode([$simulation,$duplicate,$recovered,$abaRecovery,$pdo->query('SELECT delivery_hmac,credential_hmac,status FROM topgestor_webhook_eventos')->fetchAll()]);
 foreach(['USUARIO_EXATO_FIXTURE','SENHA_EXATA_FIXTURE','OUTRA_SENHA_FIXTURE'] as $secret)topgestorPgOk(is_string($serialized)&&!str_contains($serialized,$secret),'resultados e historico nao expõem credenciais');
 topgestorPgOk((int)$pdo->query("SELECT COUNT(*) FROM information_schema.columns WHERE table_name IN ('topgestor_webhook_eventos','topgestor_webhook_resultados') AND column_name IN ('usuario','senha','token','assinatura')")->fetchColumn()===0,'schema persistente nao possui colunas de credenciais ou assinatura');
+
+$pdo->exec(<<<'SQL'
+REVOKE USAGE,SELECT ON SEQUENCE public.topgestor_webhook_eventos_id_seq,public.topgestor_webhook_resultados_id_seq FROM topgestor_test_restricted;
+REVOKE SELECT,INSERT,UPDATE ON public.topgestor_webhook_eventos,public.topgestor_webhook_resultados FROM topgestor_test_restricted;
+REVOKE SELECT ON public.topmaster_sistema_vencimento_versoes FROM topgestor_test_restricted;
+REVOKE SELECT (id,cliente_id,usuario,senha,vencimento), UPDATE (vencimento) ON public.sistemas FROM topgestor_test_restricted;
+REVOKE USAGE ON SCHEMA public FROM topgestor_test_restricted;
+DROP ROLE topgestor_test_restricted;
+SQL);
 
 fwrite(STDOUT,"TOPGESTOR_WEBHOOK_POSTGRES18_TEST_PASS\n");

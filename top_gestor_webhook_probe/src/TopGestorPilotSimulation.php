@@ -34,11 +34,7 @@ final class TopGestorControlledSimulationService
             throw new RuntimeException('REST_CONFIRMATION_INVALID');
         }
 
-        $eventKey = hash_hmac(
-            'sha256',
-            'rest-reconfirmation'.chr(0).$customerId.chr(0).$expiration,
-            $this->eventKeySecret,
-        );
+        $eventKey = self::eventKey($customerId, $expiration, $this->eventKeySecret);
         $result = $this->processor->process($customer, [
             'event_key'=>$eventKey,
             'customer_id'=>$customerId,
@@ -50,6 +46,18 @@ final class TopGestorControlledSimulationService
             throw new RuntimeException('SIMULATION_WRITE_GUARD_FAILED');
         }
         return ['event_key'=>$eventKey, 'result'=>$result];
+    }
+
+    public static function eventKey(int $customerId, string $expiration, string $secret): string
+    {
+        if ($customerId <= 0 || $expiration === '' || strlen($secret) < 32) {
+            throw new InvalidArgumentException('EVENT_KEY_INVALID');
+        }
+        return hash_hmac(
+            'sha256',
+            'rest-reconfirmation'.chr(0).$customerId.chr(0).$expiration,
+            $secret,
+        );
     }
 }
 

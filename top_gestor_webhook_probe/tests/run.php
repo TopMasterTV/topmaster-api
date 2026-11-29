@@ -6,6 +6,7 @@ require_once dirname(__DIR__) . '/src/TopGestorPostgresProcessor.php';
 require_once dirname(__DIR__) . '/src/TopGestorConnectionDiagnostic.php';
 require_once dirname(__DIR__) . '/src/Probe.php';
 require_once dirname(__DIR__) . '/src/TopGestorPilotSimulation.php';
+require_once dirname(__DIR__) . '/src/TopGestorPilotApplication.php';
 require_once dirname(__DIR__) . '/src/TopGestorControlledRecovery.php';
 
 ok(topGestorRecoveryOption(['--customer=143502'], 'customer') === '143502', 'recovery CLI parses valued options');
@@ -346,6 +347,110 @@ $failedPilot = $failingPilotEndpoint->handle('POST',TopGestorPilotSimulationEndp
 $serializedFailedPilot=json_encode($failedPilot);
 ok($failedPilot['status']===503&&($failedPilot['body']['code']??'')==='PILOT_SIMULATION_FAILED','falha da simulacao piloto retorna codigo seguro');
 ok(is_string($serializedFailedPilot)&&!str_contains($serializedFailedPilot,'PRIVATE_REST_OR_DATABASE_MESSAGE'),'falha da simulacao piloto nao expoe detalhes internos');
+
+$pilotApplicationSecret = 'TEST_ONLY_PILOT_APPLICATION_SECRET_32_BYTES';
+$pilotApplicationHeaders = ['Authorization'=>'Bearer '.$pilotApplicationSecret];
+$pilotApplicationCalls = 0;
+$pilotApplicationEndpoint = new TopGestorPilotApplicationEndpoint(
+    $pilotApplicationSecret,
+    static function () use (&$pilotApplicationCalls): array {
+        $pilotApplicationCalls++;
+        return ['status'=>'aplicado','writes_executed'=>1];
+    },
+);
+$applicationDenied = $pilotApplicationEndpoint->handle(
+    'POST', TopGestorPilotApplicationEndpoint::PATH, [], '{}', 'write',
+);
+ok($applicationDenied['status']===401&&$pilotApplicationCalls===0,'aplicacao piloto rejeita autenticacao invalida antes de qualquer dependencia');
+
+$applicationSimulate = $pilotApplicationEndpoint->handle(
+    'POST', TopGestorPilotApplicationEndpoint::PATH, $pilotApplicationHeaders, '{}', 'simulate',
+);
+ok($applicationSimulate['status']===409&&($applicationSimulate['body']['code']??'')==='WRITE_MODE_REQUIRED'&&$pilotApplicationCalls===0,'aplicacao piloto permanece bloqueada sem modo de aplicacao independente');
+
+$applicationUnsafeWebhookMode = $pilotApplicationEndpoint->handle(
+    'POST', TopGestorPilotApplicationEndpoint::PATH, $pilotApplicationHeaders, '{}', 'write', 'write',
+);
+ok($applicationUnsafeWebhookMode['status']===409&&($applicationUnsafeWebhookMode['body']['code']??'')==='PERSISTENCE_MODE_MUST_REMAIN_SIMULATE'&&$pilotApplicationCalls===0,'aplicacao piloto exige que o webhook operacional permaneça em simulate');
+
+$applicationScope = $pilotApplicationEndpoint->handle(
+    'POST', TopGestorPilotApplicationEndpoint::PATH, $pilotApplicationHeaders,
+    '{"customer_id":143502,"system_id":753}', 'write',
+);
+ok($applicationScope['status']===403&&($applicationScope['body']['code']??'')==='SCOPE_NOT_ALLOWED'&&$pilotApplicationCalls===0,'aplicacao piloto rejeita qualquer tentativa HTTP de selecionar ou ampliar escopo');
+
+$applicationSuccess = $pilotApplicationEndpoint->handle(
+    'POST', TopGestorPilotApplicationEndpoint::PATH, $pilotApplicationHeaders, '{}', 'write',
+);
+ok($applicationSuccess['status']===200&&($applicationSuccess['body']['status']??'')==='aplicado'&&($applicationSuccess['body']['writes_executed']??0)===1,'aplicacao piloto aceita somente corpo vazio e uma unica escrita controlada');
+ok(($applicationSuccess['body']['customer_id']??0)===143502&&($applicationSuccess['body']['client_id']??0)===470&&($applicationSuccess['body']['system_id']??0)===753,'resposta da aplicacao preserva escopo fixado em codigo');
+
+$applicationConflictEndpoint = new TopGestorPilotApplicationEndpoint(
+    $pilotApplicationSecret,
+    static fn (): array => ['status'=>'conflito','code'=>'RECOVERY_BASELINE_CONFLICT','writes_executed'=>0],
+);
+$applicationConflict = $applicationConflictEndpoint->handle(
+    'POST', TopGestorPilotApplicationEndpoint::PATH, $pilotApplicationHeaders, '{}', 'write',
+);
+ok($applicationConflict['status']===409&&($applicationConflict['body']['writes_executed']??-1)===0,'aplicacao piloto preserva conflito de baseline sem escrita');
+
+$applicationDuplicateEndpoint = new TopGestorPilotApplicationEndpoint(
+    $pilotApplicationSecret,
+    static fn (): array => ['status'=>'falha','code'=>'RECOVERY_CONFLICT','writes_executed'=>0],
+);
+$applicationDuplicate = $applicationDuplicateEndpoint->handle(
+    'POST', TopGestorPilotApplicationEndpoint::PATH, $pilotApplicationHeaders, '{}', 'write',
+);
+ok($applicationDuplicate['status']===409&&($applicationDuplicate['body']['code']??'')==='RECOVERY_CONFLICT','aplicacao repetida e recusada pela idempotencia persistente');
+
+$applicationFailureEndpoint = new TopGestorPilotApplicationEndpoint(
+    $pilotApplicationSecret,
+    static function (): array { throw new RuntimeException('PRIVATE_REST_OR_DATABASE_MESSAGE'); },
+);
+$applicationFailure = $applicationFailureEndpoint->handle(
+    'POST', TopGestorPilotApplicationEndpoint::PATH, $pilotApplicationHeaders, '{}', 'write',
+);
+$serializedApplicationFailure = json_encode($applicationFailure);
+ok($applicationFailure['status']===503&&($applicationFailure['body']['code']??'')==='PILOT_APPLICATION_FAILED','falha da aplicacao piloto retorna codigo sanitizado');
+ok(is_string($serializedApplicationFailure)&&!str_contains($serializedApplicationFailure,'PRIVATE_REST_OR_DATABASE_MESSAGE'),'falha da aplicacao piloto nao expoe detalhes internos');
+
+$confirmedPilotCustomer = ['data'=>[
+    'id'=>143502,'usuario'=>'PILOT_USER_FIXTURE','password'=>'PILOT_PASSWORD_FIXTURE',
+    'data_de_vencimento'=>'2026-12-28',
+]];
+$recoveryCalls = 0;
+$recoveryEventKey = null;
+$applicationService = new TopGestorControlledPilotApplicationService(
+    new FakeProbeApi($confirmedPilotCustomer),
+    static function (string $eventKey, array $customer) use (&$recoveryCalls, &$recoveryEventKey): array {
+        $recoveryCalls++;
+        $recoveryEventKey = $eventKey;
+        ok(($customer['id']??0)===143502&&($customer['data_de_vencimento']??'')==='2026-12-28','servico entrega ao recovery somente confirmacao REST do piloto');
+        return ['status'=>'aplicado','writes_executed'=>1];
+    },
+    'TEST_ONLY_EVENT_KEY_SECRET_WITH_32_BYTES',
+);
+$applicationServiceResult = $applicationService->apply();
+ok(($applicationServiceResult['status']??'')==='aplicado'&&$recoveryCalls===1,'servico reconfirma REST antes de recuperar simulacao persistida');
+ok($recoveryEventKey===TopGestorControlledSimulationService::eventKey(143502,'2026-12-28','TEST_ONLY_EVENT_KEY_SECRET_WITH_32_BYTES'),'aplicacao reutiliza a mesma chave deterministica da simulacao');
+
+$wrongExpirationCustomer = $confirmedPilotCustomer;
+$wrongExpirationCustomer['data']['data_de_vencimento'] = '2027-01-28';
+$wrongExpirationRecoveryCalls = 0;
+$wrongExpirationService = new TopGestorControlledPilotApplicationService(
+    new FakeProbeApi($wrongExpirationCustomer),
+    static function () use (&$wrongExpirationRecoveryCalls): array {
+        $wrongExpirationRecoveryCalls++;
+        return ['status'=>'aplicado','writes_executed'=>1];
+    },
+    'TEST_ONLY_EVENT_KEY_SECRET_WITH_32_BYTES',
+);
+try {
+    $wrongExpirationService->apply();
+    ok(false,'vencimento REST divergente deveria ser recusado');
+} catch (RuntimeException) {
+    ok($wrongExpirationRecoveryCalls===0,'vencimento REST divergente e recusado antes da transacao');
+}
 
 // Capture mode still rejects invalid authentication and unauthorized input before REST.
 $dir=directory('capture-signature');$logs=[];$api=new FakeProbeApi(fixture());$service=probe($api,$dir,$secret,$logs,$capture);

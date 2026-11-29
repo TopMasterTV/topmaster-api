@@ -6,6 +6,7 @@ require_once dirname(__DIR__) . '/src/TopGestorPostgresProcessor.php';
 require_once dirname(__DIR__) . '/src/TopGestorConnectionDiagnostic.php';
 require_once dirname(__DIR__) . '/src/Probe.php';
 require_once dirname(__DIR__) . '/src/TopGestorPilotSimulation.php';
+require_once dirname(__DIR__) . '/src/TopGestorPilotApplication.php';
 header('Content-Type: application/json; charset=utf-8');
 $method = strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? 'GET'));
 $path = (string) (parse_url((string) ($_SERVER['REQUEST_URI'] ?? '/'), PHP_URL_PATH) ?: '/');
@@ -100,6 +101,61 @@ if ($method === 'POST' && $path === TopGestorPilotSimulationEndpoint::PATH) {
         http_response_code(503);
         echo json_encode(['status'=>'falha','code'=>'PILOT_SIMULATION_UNAVAILABLE',
             'matched_count'=>0,'conflicts'=>0,'writes_executed'=>0], JSON_UNESCAPED_SLASHES);
+    }
+    exit;
+}
+if ($method === 'POST' && $path === TopGestorPilotApplicationEndpoint::PATH) {
+    try {
+        if (getenv('TOPGESTOR_PILOT_APPLICATION_ENABLED') !== '1') {
+            throw new RuntimeException('PILOT_APPLICATION_DISABLED');
+        }
+        $applicationSecret = getenv('TOPGESTOR_PILOT_APPLICATION_SECRET');
+        $applicationMode = getenv('TOPGESTOR_PILOT_APPLICATION_MODE') ?: 'disabled';
+        $persistenceMode = getenv('TOPGESTOR_PERSISTENCE_MODE') ?: TopGestorPostgresProcessor::MODE_SIMULATE;
+        if (!is_string($applicationSecret)) throw new RuntimeException('PILOT_APPLICATION_CONFIGURATION_INVALID');
+        $rawApplicationBody = file_get_contents('php://input');
+        if (!is_string($rawApplicationBody)) throw new RuntimeException('REQUEST_BODY_UNAVAILABLE');
+        $applicationEndpoint = new TopGestorPilotApplicationEndpoint(
+            $applicationSecret,
+            static function (): array {
+                $databaseUrl = getenv('TOPGESTOR_DATABASE_URL');
+                $apiToken = getenv('TOPGESTOR_API_TOKEN');
+                $credentialKey = getenv('TOPGESTOR_CREDENTIAL_HMAC_KEY');
+                $eventKey = getenv('TOPGESTOR_EVENT_HMAC_KEY');
+                if (!is_string($databaseUrl) || trim($databaseUrl) === ''
+                    || !is_string($apiToken) || trim($apiToken) === ''
+                    || !is_string($credentialKey) || !is_string($eventKey)) {
+                    throw new RuntimeException('PILOT_APPLICATION_CONFIGURATION_INVALID');
+                }
+                $processor = new TopGestorPdoWebhookProcessor(
+                    TopGestorRestrictedPdoFactory::connect(trim($databaseUrl)),
+                    $credentialKey,
+                    [
+                        'sistema_id'=>TopGestorControlledPilotApplicationService::SYSTEM_ID,
+                        'cliente_id'=>TopGestorControlledPilotApplicationService::CLIENT_ID,
+                        'observed_expiration'=>TopGestorControlledPilotApplicationService::OBSERVED_EXPIRATION,
+                        'confirmed_expiration'=>TopGestorControlledPilotApplicationService::CONFIRMED_EXPIRATION,
+                    ],
+                );
+                return (new TopGestorControlledPilotApplicationService(
+                    new TopGestorProbeCurlApiClient(trim($apiToken)),
+                    static fn (string $deliveryHmac, array $customer): array =>
+                        $processor->recoverConfirmedSimulation($deliveryHmac, $customer),
+                    $eventKey,
+                ))->apply();
+            },
+        );
+        $applicationResponse = $applicationEndpoint->handle(
+            $method, $path, $safeHeaders, $rawApplicationBody, $applicationMode, $persistenceMode,
+        );
+        header('Cache-Control: no-store');
+        http_response_code($applicationResponse['status']);
+        echo json_encode($applicationResponse['body'], JSON_UNESCAPED_SLASHES);
+    } catch (Throwable) {
+        header('Cache-Control: no-store');
+        http_response_code(503);
+        echo json_encode(['status'=>'falha','code'=>'PILOT_APPLICATION_UNAVAILABLE',
+            'customer_id'=>143502,'client_id'=>470,'system_id'=>753,'writes_executed'=>0], JSON_UNESCAPED_SLASHES);
     }
     exit;
 }

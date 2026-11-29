@@ -60,6 +60,16 @@ function topGestorPilotApplicationDiagnosticCode(Throwable $exception): string
     return in_array($message, $allowed, true) ? $message : 'PILOT_APPLICATION_ENDPOINT_INIT_FAILED';
 }
 
+/** @return array{enabled_received:bool,enabled_recognized:bool} */
+function topGestorPilotApplicationEnabledDiagnostic(mixed $enabled): array
+{
+    $received = is_string($enabled);
+    return [
+        'enabled_received'=>$received,
+        'enabled_recognized'=>$received && hash_equals('1', $enabled),
+    ];
+}
+
 if (defined('TOPGESTOR_INDEX_BOOTSTRAP_TEST_ONLY') && TOPGESTOR_INDEX_BOOTSTRAP_TEST_ONLY === true) {
     return;
 }
@@ -162,11 +172,13 @@ if ($method === 'POST' && $path === TopGestorPilotSimulationEndpoint::PATH) {
     exit;
 }
 if ($method === 'POST' && $path === TopGestorPilotApplicationEndpoint::PATH) {
+    $applicationEnabled = getenv('TOPGESTOR_PILOT_APPLICATION_ENABLED');
+    $applicationEnabledDiagnostic = topGestorPilotApplicationEnabledDiagnostic($applicationEnabled);
     try {
         $applicationMode = getenv('TOPGESTOR_PILOT_APPLICATION_MODE') ?: 'disabled';
         $persistenceMode = getenv('TOPGESTOR_PERSISTENCE_MODE') ?: TopGestorPostgresProcessor::MODE_SIMULATE;
         $bootstrap = topGestorPilotApplicationBootstrap(
-            getenv('TOPGESTOR_PILOT_APPLICATION_ENABLED'),
+            $applicationEnabled,
             getenv('TOPGESTOR_PILOT_APPLICATION_SECRET'),
             static fn (): string|false => file_get_contents('php://input'),
             static fn (string $secret): TopGestorPilotApplicationEndpoint => new TopGestorPilotApplicationEndpoint(
@@ -212,7 +224,9 @@ if ($method === 'POST' && $path === TopGestorPilotApplicationEndpoint::PATH) {
         header('Cache-Control: no-store');
         http_response_code(503);
         echo json_encode(['status'=>'falha','code'=>topGestorPilotApplicationDiagnosticCode($exception),
-            'customer_id'=>143502,'client_id'=>470,'system_id'=>753,'writes_executed'=>0], JSON_UNESCAPED_SLASHES);
+            'customer_id'=>143502,'client_id'=>470,'system_id'=>753,'writes_executed'=>0,
+            'enabled_received'=>$applicationEnabledDiagnostic['enabled_received'],
+            'enabled_recognized'=>$applicationEnabledDiagnostic['enabled_recognized']], JSON_UNESCAPED_SLASHES);
     }
     exit;
 }

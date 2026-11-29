@@ -326,6 +326,26 @@ ok(
         && $successfulBootstrap['endpoint'] instanceof stdClass,
     'bootstrap valido apenas prepara endpoint e nao aciona caminho de escrita',
 );
+ok(
+    topGestorPilotApplicationEnabledDiagnostic(false)
+        === ['enabled_received'=>false,'enabled_recognized'=>false],
+    'diagnostico informa variavel de ativacao ausente sem revelar valor',
+);
+ok(
+    topGestorPilotApplicationEnabledDiagnostic('0')
+        === ['enabled_received'=>true,'enabled_recognized'=>false],
+    'diagnostico informa variavel recebida mas nao reconhecida sem revelar valor',
+);
+ok(
+    topGestorPilotApplicationEnabledDiagnostic("1\n")
+        === ['enabled_received'=>true,'enabled_recognized'=>false],
+    'diagnostico rejeita ativacao com caractere adicional',
+);
+ok(
+    topGestorPilotApplicationEnabledDiagnostic('1')
+        === ['enabled_received'=>true,'enabled_recognized'=>true],
+    'diagnostico reconhece ENABLED igual a string exata 1',
+);
 
 final class FakePilotSimulationProcessor implements TopGestorWebhookPersistenceProcessor
 {

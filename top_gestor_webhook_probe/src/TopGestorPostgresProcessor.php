@@ -246,6 +246,7 @@ final class TopGestorRestrictedPdoFactory
 
 final class TopGestorPdoWebhookProcessor implements TopGestorWebhookPersistenceProcessor
 {
+    private const ACCEPTED_EVENTS = ['customer.renewed','renewal.panel_succeeded'];
     /** @param array<string,mixed> $pilot */
     public function __construct(
         private readonly PDO $pdo,
@@ -262,9 +263,11 @@ final class TopGestorPdoWebhookProcessor implements TopGestorWebhookPersistenceP
         $credentials = $this->credentials($mainCustomer);
         $expiration = $this->date($mainCustomer['data_de_vencimento'] ?? null);
         $deliveryHmac = $eventContext['event_key'] ?? null;
+        $eventType = $eventContext['event_type'] ?? 'customer.renewed';
         $customerId = filter_var($eventContext['customer_id'] ?? null, FILTER_VALIDATE_INT, ['options'=>['min_range'=>1]]);
         if ($credentials === null || $expiration === null || !is_string($deliveryHmac)
-            || preg_match('/\A[a-f0-9]{64}\z/', $deliveryHmac) !== 1 || $customerId === false) return $this->failure('PERSISTENCE_INPUT_INVALID');
+            || preg_match('/\A[a-f0-9]{64}\z/', $deliveryHmac) !== 1 || $customerId === false
+            || !is_string($eventType) || !in_array($eventType,self::ACCEPTED_EVENTS,true)) return $this->failure('PERSISTENCE_INPUT_INVALID');
         $globalReconciliation = $this->globalAutomationEnabled
             && ($eventContext['reconcile_current_rest'] ?? false) === true;
         $restConfirmation = $eventContext['rest_confirmation'] ?? null;
@@ -291,7 +294,7 @@ final class TopGestorPdoWebhookProcessor implements TopGestorWebhookPersistenceP
                 $expiration = $confirmed['expiration'];
             }
             $stage = 'reserve_event';
-            $eventId = $this->reserveEvent($deliveryHmac,$credentialHmac,(int)$customerId,$expiration,$occurredAt,$trustedOrder,$mode);
+            $eventId = $this->reserveEvent($deliveryHmac,$credentialHmac,$eventType,(int)$customerId,$expiration,$occurredAt,$trustedOrder,$mode);
             if ($eventId === null) { $this->pdo->rollBack(); return ['status'=>'conflito','code'=>'EVENT_DUPLICATE','writes_executed'=>0]; }
             $stage = 'order_check';
             if (!$globalReconciliation && !$this->orderAccepted($eventId,$credentialHmac,$occurredAt,$trustedOrder)) {
@@ -387,11 +390,12 @@ final class TopGestorPdoWebhookProcessor implements TopGestorWebhookPersistenceP
         } catch(Throwable $exception){if($this->pdo->inTransaction())$this->pdo->rollBack();return $this->transactionFailure('RECOVERY_CONFLICT',$stage,$exception);}
     }
 
-    private function reserveEvent(string $delivery,string $binding,int $customer,string $expiration,?string $occurred,bool $trusted,string $mode): ?int
+    private function reserveEvent(string $delivery,string $binding,string $eventType,int $customer,string $expiration,?string $occurred,bool $trusted,string $mode): ?int
     {
-        $s=$this->pdo->prepare("INSERT INTO topgestor_webhook_eventos(delivery_hmac,credential_hmac,evento,topgestor_customer_id,vencimento_confirmado,ocorrido_em,ordenacao_confiavel,modo) VALUES(:d,:c,'customer.renewed',:customer,:v,:o,:t,:m) ON CONFLICT(delivery_hmac) DO NOTHING RETURNING id");
+        $s=$this->pdo->prepare("INSERT INTO topgestor_webhook_eventos(delivery_hmac,credential_hmac,evento,topgestor_customer_id,vencimento_confirmado,ocorrido_em,ordenacao_confiavel,modo) VALUES(:d,:c,:event,:customer,:v,:o,:t,:m) ON CONFLICT(delivery_hmac) DO NOTHING RETURNING id");
         $s->bindValue(':d',$delivery,PDO::PARAM_STR);
         $s->bindValue(':c',$binding,PDO::PARAM_STR);
+        $s->bindValue(':event',$eventType,PDO::PARAM_STR);
         $s->bindValue(':customer',$customer,PDO::PARAM_INT);
         $s->bindValue(':v',$expiration,PDO::PARAM_STR);
         $this->bindNullable($s,':o',$occurred,PDO::PARAM_STR);

@@ -308,6 +308,8 @@ final class TopGestorProbeDeliveryGuard
 final class TopGestorWebhookProbe
 {
     public const EVENT = 'customer.renewed';
+    public const PANEL_RENEWAL_EVENT = 'renewal.panel_succeeded';
+    private const ACCEPTED_EVENTS = [self::EVENT, self::PANEL_RENEWAL_EVENT];
     public const ALLOWED_CUSTOMER_ID = '143502';
     private const MAX_BODY_BYTES = 65536;
     /** @var Closure(array<string, mixed>):void */
@@ -370,7 +372,7 @@ final class TopGestorWebhookProbe
                 'customer_id_hash'=>$customerId !== null ? $this->safeHash($customerId) : null,
                 'payload_keys'=>array_values(array_map('strval', array_keys($payload)))];
         }
-        if ($event !== self::EVENT) { ($this->logger)($safeLog + ['result'=>'event_ignored']); return $this->respond(202, 'EVENT_IGNORED', $requestId); }
+        if (!in_array($event, self::ACCEPTED_EVENTS, true)) { ($this->logger)($safeLog + ['result'=>'event_ignored']); return $this->respond(202, 'EVENT_IGNORED', $requestId); }
         if ($deliveryId === null) { ($this->logger)($safeLog + ['result'=>'delivery_id_missing']); return $this->respond(400, 'DELIVERY_ID_MISSING', $requestId); }
         $customerAllowed = $this->globalAutomationEnabled
             ? preg_match('/\A[1-9][0-9]*\z/', (string)$customerId) === 1
@@ -403,6 +405,7 @@ final class TopGestorWebhookProbe
                 if ($this->persistenceEventHmacKey === null || strlen($this->persistenceEventHmacKey) < 32) throw new RuntimeException('PERSISTENCE_EVENT_KEY_INVALID');
                 $persistenceResult = $this->persistenceProcessor->process($customer, [
                     'event_key'=>hash_hmac('sha256',$deliveryId,$this->persistenceEventHmacKey),
+                    'event_type'=>$event,
                     'customer_id'=>(int)$customerId,
                     'occurred_at'=>null,
                     'ordering_trusted'=>false,

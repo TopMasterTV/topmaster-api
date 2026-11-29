@@ -653,10 +653,22 @@ ok($api->customerIds===['999999'],'automacao global reconcilia pela REST o clien
 ok($globalProcessor->calls===1&&($globalProcessor->contexts[0]['reconcile_current_rest']??false)===true&&is_callable($globalProcessor->contexts[0]['rest_confirmation']??null),'webhook global aciona processador com reconciliacao REST atual');
 ok(($result['body']['code']??'')==='PROBE_CONFIRMED','automacao global nao restringe produto ou cliente piloto');cleanup($dir);
 
-// Other event.
-$dir=directory('event');$logs=[];$api=new FakeProbeApi(fixture());$service=probe($api,$dir,$secret,$logs);$other=signed($secret,(int) TopGestorWebhookProbe::ALLOWED_CUSTOMER_ID,'other','renewal.panel_succeeded');
+// Explicitly validated panel renewal event.
+$dir=directory('panel-succeeded');$logs=[];$api=new FakeProbeApi(fixture());$service=probe($api,$dir,$secret,$logs);$panel=signed($secret,(int) TopGestorWebhookProbe::ALLOWED_CUSTOMER_ID,'panel-succeeded','renewal.panel_succeeded');
+$result=$service->handle('POST','/webhooks/top-gestor',$jsonHeaders+['X-Hub-Signature-256'=>$panel['signature']],$panel['body']);
+ok($result['status']===200&&($result['body']['code']??'')==='PROBE_CONFIRMED','renewal.panel_succeeded autenticado aciona reconciliacao REST');ok($api->calls===1,'renewal.panel_succeeded consulta REST uma vez');cleanup($dir);
+
+$dir=directory('panel-without-customer');$logs=[];$api=new FakeProbeApi(fixture());$service=probe($api,$dir,$secret,$logs);
+$panelWithoutCustomerBody=json_encode(['event'=>'renewal.panel_succeeded','delivery_id'=>'panel-without-customer'],JSON_UNESCAPED_SLASHES);
+if(!is_string($panelWithoutCustomerBody))throw new RuntimeException('FIXTURE_INVALID');
+$panelWithoutCustomerSignature='sha256='.hash_hmac('sha256',$panelWithoutCustomerBody,$secret);
+$result=$service->handle('POST','/webhooks/top-gestor',$jsonHeaders+['X-Hub-Signature-256'=>$panelWithoutCustomerSignature],$panelWithoutCustomerBody);
+ok($result['status']===403&&($result['body']['code']??'')==='CUSTOMER_REJECTED','renewal.panel_succeeded sem customer_id e rejeitado');ok($api->calls===0,'evento sem customer_id nao consulta REST');cleanup($dir);
+
+// Unknown renewal event remains ignored; there is no wildcard renewal.* rule.
+$dir=directory('event');$logs=[];$api=new FakeProbeApi(fixture());$service=probe($api,$dir,$secret,$logs);$other=signed($secret,(int) TopGestorWebhookProbe::ALLOWED_CUSTOMER_ID,'other','renewal.started');
 $result=$service->handle('POST','/webhooks/top-gestor',$jsonHeaders+['X-Hub-Signature-256'=>$other['signature']],$other['body']);
-ok($result['status']===202,'evento diferente ignorado');ok($api->calls===0,'evento diferente nao consulta API');cleanup($dir);
+ok($result['status']===202&&($result['body']['code']??'')==='EVENT_IGNORED','evento renewal desconhecido permanece ignorado');ok($api->calls===0,'evento desconhecido nao consulta API');cleanup($dir);
 
 // Main product mismatch.
 $dir=directory('product');$logs=[];$api=new FakeProbeApi(fixture('9999','Sistema OUTRO'));$service=probe($api,$dir,$secret,$logs);$product=signed($secret,(int) TopGestorWebhookProbe::ALLOWED_CUSTOMER_ID,'product');

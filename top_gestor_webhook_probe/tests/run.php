@@ -5,6 +5,7 @@ declare(strict_types=1);
 require_once dirname(__DIR__) . '/src/TopGestorPostgresProcessor.php';
 require_once dirname(__DIR__) . '/src/TopGestorConnectionDiagnostic.php';
 require_once dirname(__DIR__) . '/src/Probe.php';
+require_once dirname(__DIR__) . '/src/TopGestorPilotSimulation.php';
 require_once dirname(__DIR__) . '/src/TopGestorControlledRecovery.php';
 
 ok(topGestorRecoveryOption(['--customer=143502'], 'customer') === '143502', 'recovery CLI parses valued options');
@@ -221,6 +222,28 @@ foreach($indicatorCases as [$caseName,$caseFixture,$usuarioPresent,$usuarioFille
     cleanup($dir);
 }
 
+final class FakePilotSimulationProcessor implements TopGestorWebhookPersistenceProcessor
+{
+    public int $calls = 0;
+    /** @var list<array<string,mixed>> */
+    public array $contexts = [];
+    /** @var list<string> */
+    public array $modes = [];
+
+    public function process(array $mainCustomer, array $eventContext, string $mode = 'simulate'): array
+    {
+        $this->calls++;
+        $this->contexts[] = $eventContext;
+        $this->modes[] = $mode;
+        if ($mode !== TopGestorPostgresProcessor::MODE_SIMULATE) {
+            throw new RuntimeException('WRITE_MODE_FORBIDDEN_IN_TEST');
+        }
+        return ['status'=>'simulado','matched_count'=>1,
+            'results'=>[['sistema_id'=>753,'cliente_id'=>470,'status'=>'simulado']],
+            'writes_executed'=>0];
+    }
+}
+
 $connectionDiagnosticSecret = 'TEST_ONLY_CONNECTION_DIAGNOSTIC_SECRET_32_BYTES';
 $connectionCheckCalls = 0;
 $connectionDiagnostic = new TopGestorConnectionDiagnostic(
@@ -260,6 +283,69 @@ ok(!str_contains(json_encode($failedConnectionResult) ?: '', 'PRIVATE_DATABASE_M
 
 ok(preg_match('/\A\s*SELECT\b/i', TopGestorPostgresConnectionCheck::READ_ONLY_SQL) === 1, 'diagnostico PostgreSQL usa SELECT');
 ok(preg_match('/\b(INSERT|UPDATE|DELETE|ALTER|CREATE|DROP|TRUNCATE|GRANT|REVOKE)\b/i', TopGestorPostgresConnectionCheck::READ_ONLY_SQL) === 0, 'diagnostico PostgreSQL nao possui instrucao de escrita ou DDL');
+
+$pilotSimulationSecret = 'TEST_ONLY_PILOT_SIMULATION_SECRET_32_BYTES';
+$pilotProcessor = new FakePilotSimulationProcessor();
+$pilotApi = new FakeProbeApi(fixture());
+$pilotService = new TopGestorControlledSimulationService(
+    $pilotApi,
+    $pilotProcessor,
+    'TEST_ONLY_EVENT_KEY_SECRET_WITH_32_BYTES',
+);
+$pilotEndpointCalls = 0;
+$pilotEndpoint = new TopGestorPilotSimulationEndpoint(
+    $pilotSimulationSecret,
+    static function (int $customerId) use ($pilotService, &$pilotEndpointCalls): array {
+        $pilotEndpointCalls++;
+        return $pilotService->simulate($customerId);
+    },
+);
+$pilotBody = json_encode(['customer_id'=>143502], JSON_UNESCAPED_SLASHES);
+if (!is_string($pilotBody)) throw new RuntimeException('PILOT_TEST_BODY_INVALID');
+
+$pilotDenied = $pilotEndpoint->handle('POST',TopGestorPilotSimulationEndpoint::PATH,[],$pilotBody,'simulate');
+ok($pilotDenied['status']===401&&($pilotDenied['body']['code']??'')==='AUTHENTICATION_FAILED','simulacao piloto rejeita acesso sem autenticacao');
+ok($pilotEndpointCalls===0,'acesso negado nao consulta REST nem PostgreSQL');
+
+$pilotHeaders = ['Authorization'=>'Bearer '.$pilotSimulationSecret];
+$foreignPilotBody = json_encode(['customer_id'=>999999], JSON_UNESCAPED_SLASHES);
+$pilotForeign = $pilotEndpoint->handle('POST',TopGestorPilotSimulationEndpoint::PATH,$pilotHeaders,(string)$foreignPilotBody,'simulate');
+ok($pilotForeign['status']===403&&($pilotForeign['body']['code']??'')==='CUSTOMER_NOT_ALLOWED','simulacao piloto rejeita cliente diferente');
+ok($pilotEndpointCalls===0,'cliente diferente nao consulta REST nem PostgreSQL');
+
+$pilotWrongMode = $pilotEndpoint->handle('POST',TopGestorPilotSimulationEndpoint::PATH,$pilotHeaders,$pilotBody,'write');
+ok($pilotWrongMode['status']===409&&($pilotWrongMode['body']['code']??'')==='SIMULATE_MODE_REQUIRED','simulacao piloto recusa modo write');
+ok($pilotEndpointCalls===0,'modo write recusado antes de qualquer processamento');
+
+$pilotModeOverrideBody = json_encode(['customer_id'=>143502,'mode'=>'write'], JSON_UNESCAPED_SLASHES);
+$pilotModeOverride = $pilotEndpoint->handle('POST',TopGestorPilotSimulationEndpoint::PATH,$pilotHeaders,(string)$pilotModeOverrideBody,'simulate');
+ok($pilotModeOverride['status']===403&&($pilotModeOverride['body']['code']??'')==='CUSTOMER_NOT_ALLOWED','simulacao piloto nao aceita modo por parametro HTTP');
+
+$pilotSuccess = $pilotEndpoint->handle('POST',TopGestorPilotSimulationEndpoint::PATH,$pilotHeaders,$pilotBody,'simulate');
+ok($pilotSuccess['status']===200&&($pilotSuccess['body']['status']??'')==='simulado','simulacao piloto confirma REST e processa cliente permitido');
+ok(($pilotSuccess['body']['matched_count']??0)===1&&($pilotSuccess['body']['conflicts']??-1)===0,'simulacao piloto retorna contagens sanitizadas');
+ok(($pilotSuccess['body']['writes_executed']??-1)===0&&$pilotProcessor->modes===['simulate'],'simulacao piloto forca simulate e nao altera sistemas');
+
+$firstPilotKey=$pilotProcessor->contexts[0]['event_key']??null;
+$pilotService->simulate(143502);
+$secondPilotKey=$pilotProcessor->contexts[1]['event_key']??null;
+ok(is_string($firstPilotKey)&&$firstPilotKey===$secondPilotKey,'reconfirmacao identica reutiliza chave deterministica para idempotencia e concorrencia');
+
+$processorFailureEndpoint = new TopGestorPilotSimulationEndpoint(
+    $pilotSimulationSecret,
+    static fn (): array => ['result'=>['status'=>'falha','code'=>'PERSISTENCE_TRANSACTION_FAILED','writes_executed'=>0]],
+);
+$processorFailure = $processorFailureEndpoint->handle('POST',TopGestorPilotSimulationEndpoint::PATH,$pilotHeaders,$pilotBody,'simulate');
+ok($processorFailure['status']===503&&($processorFailure['body']['code']??'')==='PERSISTENCE_TRANSACTION_FAILED','falha sanitizada do processador preserva codigo e retorna indisponibilidade');
+
+$failingPilotEndpoint = new TopGestorPilotSimulationEndpoint(
+    $pilotSimulationSecret,
+    static function (): array { throw new RuntimeException('PRIVATE_REST_OR_DATABASE_MESSAGE'); },
+);
+$failedPilot = $failingPilotEndpoint->handle('POST',TopGestorPilotSimulationEndpoint::PATH,$pilotHeaders,$pilotBody,'simulate');
+$serializedFailedPilot=json_encode($failedPilot);
+ok($failedPilot['status']===503&&($failedPilot['body']['code']??'')==='PILOT_SIMULATION_FAILED','falha da simulacao piloto retorna codigo seguro');
+ok(is_string($serializedFailedPilot)&&!str_contains($serializedFailedPilot,'PRIVATE_REST_OR_DATABASE_MESSAGE'),'falha da simulacao piloto nao expoe detalhes internos');
 
 // Capture mode still rejects invalid authentication and unauthorized input before REST.
 $dir=directory('capture-signature');$logs=[];$api=new FakeProbeApi(fixture());$service=probe($api,$dir,$secret,$logs,$capture);

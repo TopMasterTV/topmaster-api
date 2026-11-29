@@ -5,6 +5,7 @@ declare(strict_types=1);
 require_once dirname(__DIR__) . '/src/TopGestorPostgresProcessor.php';
 require_once dirname(__DIR__) . '/src/TopGestorConnectionDiagnostic.php';
 require_once dirname(__DIR__) . '/src/Probe.php';
+require_once dirname(__DIR__) . '/src/TopGestorPilotSimulation.php';
 header('Content-Type: application/json; charset=utf-8');
 $method = strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? 'GET'));
 $path = (string) (parse_url((string) ($_SERVER['REQUEST_URI'] ?? '/'), PHP_URL_PATH) ?: '/');
@@ -52,6 +53,53 @@ if ($method === 'GET' && $path === TopGestorConnectionDiagnostic::PATH) {
         header('Cache-Control: no-store');
         http_response_code(503);
         echo 'DIAGNOSTIC_UNAVAILABLE';
+    }
+    exit;
+}
+if ($method === 'POST' && $path === TopGestorPilotSimulationEndpoint::PATH) {
+    try {
+        if (getenv('TOPGESTOR_PILOT_SIMULATION_ENABLED') !== '1') {
+            throw new RuntimeException('PILOT_SIMULATION_DISABLED');
+        }
+        $simulationSecret = getenv('TOPGESTOR_PILOT_SIMULATION_SECRET');
+        $persistenceMode = getenv('TOPGESTOR_PERSISTENCE_MODE') ?: TopGestorPostgresProcessor::MODE_SIMULATE;
+        if (!is_string($simulationSecret)) throw new RuntimeException('PILOT_SIMULATION_CONFIGURATION_INVALID');
+        $rawSimulationBody = file_get_contents('php://input');
+        if (!is_string($rawSimulationBody)) throw new RuntimeException('REQUEST_BODY_UNAVAILABLE');
+        $simulationEndpoint = new TopGestorPilotSimulationEndpoint(
+            $simulationSecret,
+            static function (int $customerId): array {
+                $databaseUrl = getenv('TOPGESTOR_DATABASE_URL');
+                $apiToken = getenv('TOPGESTOR_API_TOKEN');
+                $credentialKey = getenv('TOPGESTOR_CREDENTIAL_HMAC_KEY');
+                $eventKey = getenv('TOPGESTOR_EVENT_HMAC_KEY');
+                if (!is_string($databaseUrl) || trim($databaseUrl) === ''
+                    || !is_string($apiToken) || trim($apiToken) === ''
+                    || !is_string($credentialKey) || !is_string($eventKey)) {
+                    throw new RuntimeException('PILOT_SIMULATION_CONFIGURATION_INVALID');
+                }
+                $processor = new TopGestorPdoWebhookProcessor(
+                    TopGestorRestrictedPdoFactory::connect(trim($databaseUrl)),
+                    $credentialKey,
+                );
+                return (new TopGestorControlledSimulationService(
+                    new TopGestorProbeCurlApiClient(trim($apiToken)),
+                    $processor,
+                    $eventKey,
+                ))->simulate($customerId);
+            },
+        );
+        $simulationResponse = $simulationEndpoint->handle(
+            $method, $path, $safeHeaders, $rawSimulationBody, $persistenceMode,
+        );
+        header('Cache-Control: no-store');
+        http_response_code($simulationResponse['status']);
+        echo json_encode($simulationResponse['body'], JSON_UNESCAPED_SLASHES);
+    } catch (Throwable) {
+        header('Cache-Control: no-store');
+        http_response_code(503);
+        echo json_encode(['status'=>'falha','code'=>'PILOT_SIMULATION_UNAVAILABLE',
+            'matched_count'=>0,'conflicts'=>0,'writes_executed'=>0], JSON_UNESCAPED_SLASHES);
     }
     exit;
 }

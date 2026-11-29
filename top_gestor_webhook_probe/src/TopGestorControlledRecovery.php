@@ -9,6 +9,7 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/TopGestorPostgresProcessor.php';
 require_once __DIR__ . '/Probe.php';
+require_once __DIR__ . '/TopGestorPilotSimulation.php';
 
 function topGestorRecoveryOption(array $arguments, string $name): ?string
 {
@@ -44,13 +45,6 @@ function topGestorRecoveryMain(array $arguments): int
             throw new RuntimeException('CONFIGURATION_INCOMPLETE');
         }
 
-        $customerResponse = (new TopGestorProbeCurlApiClient($apiToken))->fetchCustomer((string)$customerId);
-        $customer = isset($customerResponse['data']) && is_array($customerResponse['data'])
-            ? $customerResponse['data']
-            : $customerResponse;
-        $restId = filter_var($customer['id'] ?? $customer['customer_id'] ?? null, FILTER_VALIDATE_INT);
-        if ($restId !== $customerId) throw new RuntimeException('REST_CUSTOMER_MISMATCH');
-
         $pilot = [
             'sistema_id' => filter_var(getenv('TOPGESTOR_PILOT_SYSTEM_ID') ?: null, FILTER_VALIDATE_INT),
             'cliente_id' => filter_var(getenv('TOPGESTOR_PILOT_CLIENT_ID') ?: null, FILTER_VALIDATE_INT),
@@ -64,19 +58,13 @@ function topGestorRecoveryMain(array $arguments): int
         );
 
         if ($prepare) {
-            $expiration = $customer['data_de_vencimento'] ?? null;
-            if (!is_string($expiration) || $expiration === '') throw new RuntimeException('REST_EXPIRATION_MISSING');
-            $eventKey = hash_hmac(
-                'sha256',
-                'rest-reconfirmation' . chr(0) . $customerId . chr(0) . $expiration,
-                $eventKeySecret
-            );
-            $result = $processor->process($customer, [
-                'event_key' => $eventKey,
-                'customer_id' => $customerId,
-                'ordering_trusted' => false,
-                'source' => 'controlled_rest_reconfirmation',
-            ], 'simulate');
+            $prepared = (new TopGestorControlledSimulationService(
+                new TopGestorProbeCurlApiClient($apiToken),
+                $processor,
+                $eventKeySecret,
+            ))->simulate($customerId);
+            $eventKey = $prepared['event_key'];
+            $result = $prepared['result'];
         } else {
             if (!topGestorRecoveryHasFlag($arguments, 'apply-pilot')) {
                 throw new RuntimeException('APPLY_PILOT_FLAG_REQUIRED');
@@ -93,6 +81,12 @@ function topGestorRecoveryMain(array $arguments): int
             if (!is_string($eventKey) || preg_match('/\A[a-f0-9]{64}\z/', $eventKey) !== 1) {
                 throw new RuntimeException('EVENT_KEY_INVALID');
             }
+            $customerResponse = (new TopGestorProbeCurlApiClient($apiToken))->fetchCustomer((string)$customerId);
+            $customer = isset($customerResponse['data']) && is_array($customerResponse['data'])
+                ? $customerResponse['data']
+                : $customerResponse;
+            $restId = filter_var($customer['id'] ?? $customer['customer_id'] ?? null, FILTER_VALIDATE_INT);
+            if ($restId !== $customerId) throw new RuntimeException('REST_CUSTOMER_MISMATCH');
             $result = $processor->recoverConfirmedSimulation($eventKey, $customer);
         }
 

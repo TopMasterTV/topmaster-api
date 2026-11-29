@@ -98,25 +98,29 @@ foreach ($clientes as &$cliente) {
 
     $cliente['total_sistemas'] = count($sistemas);
 
-    $maiorVencimento = null;
+    $menorVencimento = null;
+    $pendentesVencimento = 0;
 
     foreach ($sistemas as $s) {
 
-        if (!empty($s['vencimento'])) {
+        if (empty($s['vencimento'])) {
+            $pendentesVencimento++;
+        } else {
 
             $data = strtotime($s['vencimento']);
 
-            if ($maiorVencimento === null || $data > $maiorVencimento) {
-                $maiorVencimento = $data;
+            if ($menorVencimento === null || $data < $menorVencimento) {
+                $menorVencimento = $data;
             }
         }
     }
 
-    if ($maiorVencimento) {
-        $cliente['vencimento_principal'] = date('Y-m-d', $maiorVencimento);
+    if ($menorVencimento) {
+        $cliente['vencimento_principal'] = date('Y-m-d', $menorVencimento);
     } else {
         $cliente['vencimento_principal'] = null;
     }
+    $cliente['sistemas_pendentes_vencimento'] = $pendentesVencimento;
 }
 
 echo json_encode([

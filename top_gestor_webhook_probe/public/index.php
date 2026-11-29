@@ -252,8 +252,11 @@ try {
         exit;
     }
 
-    $allowedCustomer = requiredProbeEnvironment('TOPGESTOR_ALLOWED_CUSTOMER_ID');
-    if (!hash_equals(TopGestorWebhookProbe::ALLOWED_CUSTOMER_ID, $allowedCustomer)) throw new RuntimeException('PROBE_CONFIGURATION_INVALID');
+    $globalAutomationEnabled = getenv('TOPGESTOR_GLOBAL_AUTOMATION_ENABLED') === '1';
+    if (!$globalAutomationEnabled) {
+        $allowedCustomer = requiredProbeEnvironment('TOPGESTOR_ALLOWED_CUSTOMER_ID');
+        if (!hash_equals(TopGestorWebhookProbe::ALLOWED_CUSTOMER_ID, $allowedCustomer)) throw new RuntimeException('PROBE_CONFIGURATION_INVALID');
+    }
     $secret = requiredProbeEnvironment('TOPGESTOR_WEBHOOK_SECRET');
     $apiClient = new TopGestorProbeCurlApiClient(requiredProbeEnvironment('TOPGESTOR_API_TOKEN'));
     $guard = new TopGestorProbeDeliveryGuard(
@@ -268,6 +271,9 @@ try {
     $persistenceEventKey = null;
     $persistenceMode = getenv('TOPGESTOR_PERSISTENCE_MODE') ?: 'simulate';
     $persistenceUrl = getenv('TOPGESTOR_DATABASE_URL');
+    if ($globalAutomationEnabled && (!is_string($persistenceUrl) || trim($persistenceUrl) === '')) {
+        throw new RuntimeException('PROBE_CONFIGURATION_INVALID');
+    }
     if (is_string($persistenceUrl) && trim($persistenceUrl) !== '') {
         $persistenceEventKey = requiredProbeEnvironment('TOPGESTOR_EVENT_HMAC_KEY');
         $pilot = [
@@ -280,6 +286,7 @@ try {
             TopGestorRestrictedPdoFactory::connect(trim($persistenceUrl)),
             requiredProbeEnvironment('TOPGESTOR_CREDENTIAL_HMAC_KEY'),
             $pilot,
+            $globalAutomationEnabled,
         );
     }
     $probe = new TopGestorWebhookProbe(
@@ -291,6 +298,7 @@ try {
         $persistenceProcessor,
         $persistenceMode,
         $persistenceEventKey,
+        $globalAutomationEnabled,
     );
     $result = $probe->handle($method, $path, $safeHeaders, $rawBody);
     http_response_code($result['status']);

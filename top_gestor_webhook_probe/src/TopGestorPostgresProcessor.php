@@ -251,6 +251,7 @@ final class TopGestorPdoWebhookProcessor implements TopGestorWebhookPersistenceP
         private readonly PDO $pdo,
         private readonly string $credentialHmacKey,
         private readonly array $pilot = [],
+        private readonly bool $globalAutomationEnabled = false,
     ) {
         if (strlen($credentialHmacKey) < 32) throw new InvalidArgumentException('CREDENTIAL_HMAC_KEY_INVALID');
     }
@@ -264,7 +265,15 @@ final class TopGestorPdoWebhookProcessor implements TopGestorWebhookPersistenceP
         $customerId = filter_var($eventContext['customer_id'] ?? null, FILTER_VALIDATE_INT, ['options'=>['min_range'=>1]]);
         if ($credentials === null || $expiration === null || !is_string($deliveryHmac)
             || preg_match('/\A[a-f0-9]{64}\z/', $deliveryHmac) !== 1 || $customerId === false) return $this->failure('PERSISTENCE_INPUT_INVALID');
-        if ($mode === 'write' && !$this->pilotIsComplete($expiration)) return $this->failure('WRITE_PILOT_NOT_AUTHORIZED');
+        $globalReconciliation = $this->globalAutomationEnabled
+            && ($eventContext['reconcile_current_rest'] ?? false) === true;
+        $restConfirmation = $eventContext['rest_confirmation'] ?? null;
+        if ($mode === 'write' && !$globalReconciliation && !$this->pilotIsComplete($expiration)) {
+            return $this->failure('WRITE_PILOT_NOT_AUTHORIZED');
+        }
+        if ($mode === 'write' && $globalReconciliation && !is_callable($restConfirmation)) {
+            return $this->failure('GLOBAL_REST_CONFIRMATION_REQUIRED');
+        }
         $credentialHmac = hash_hmac('sha256', $credentials['usuario']."\0".$credentials['senha'], $this->credentialHmacKey);
         $occurredAt = is_string($eventContext['occurred_at'] ?? null) ? $eventContext['occurred_at'] : null;
         $trustedOrder = ($eventContext['ordering_trusted'] ?? false) === true && $occurredAt !== null;
@@ -272,11 +281,20 @@ final class TopGestorPdoWebhookProcessor implements TopGestorWebhookPersistenceP
         $stage = 'begin_transaction';
         try {
             $this->pdo->beginTransaction();
+            if ($mode === 'write' && $globalReconciliation) {
+                $stage = 'lock_global_credential';
+                $this->lockGlobalCredential($credentialHmac);
+                $stage = 'confirm_current_rest';
+                $confirmed = $this->confirmedRestCustomer($restConfirmation,(int)$customerId,$credentialHmac);
+                if ($confirmed === null) throw new RuntimeException('GLOBAL_REST_CONFIRMATION_INVALID');
+                $credentials = $confirmed['credentials'];
+                $expiration = $confirmed['expiration'];
+            }
             $stage = 'reserve_event';
             $eventId = $this->reserveEvent($deliveryHmac,$credentialHmac,(int)$customerId,$expiration,$occurredAt,$trustedOrder,$mode);
             if ($eventId === null) { $this->pdo->rollBack(); return ['status'=>'conflito','code'=>'EVENT_DUPLICATE','writes_executed'=>0]; }
             $stage = 'order_check';
-            if (!$this->orderAccepted($eventId,$credentialHmac,$occurredAt,$trustedOrder)) {
+            if (!$globalReconciliation && !$this->orderAccepted($eventId,$credentialHmac,$occurredAt,$trustedOrder)) {
                 $stage = 'finish_unproven_order';
                 $this->finishEvent($eventId,'conflito',0,0,1,'EVENT_ORDER_UNPROVEN');
                 $stage = 'commit_unproven_order';
@@ -289,9 +307,38 @@ final class TopGestorPdoWebhookProcessor implements TopGestorWebhookPersistenceP
                 $stage = 'set_write_origin';
                 $this->pdo->exec("SET LOCAL topmaster.vencimento_origem = 'topgestor'");
             }
-            foreach ($systems as $system) {
+            if ($mode === 'write' && $globalReconciliation) {
+                $stage = 'prepare_global_reconciliation';
+                [$globalResults,$globalBlocked] = $this->prepareGlobalReconciliation(
+                    $systems,$credentialHmac,$eventId,$expiration
+                );
+                if (!$globalBlocked) {
+                    foreach ($systems as $index=>$system) {
+                        if ($globalResults[$index]['resultado'] !== 'simulado') continue;
+                        $stage = 'apply_global_system';
+                        $globalResults[$index] = $this->applyGlobal(
+                            $system,$credentials,$expiration,(int)$globalResults[$index]['expected_version']
+                        );
+                        if ($globalResults[$index]['resultado'] !== 'atualizado') {
+                            throw new RuntimeException('GLOBAL_CONDITIONAL_UPDATE_CONFLICT');
+                        }
+                        $writes++;
+                    }
+                    if ($writes > 0) {
+                        $stage = 'recalculate_customer_status';
+                        $this->recalculateCustomerStatus($systems,$globalResults);
+                    }
+                }
+                foreach ($systems as $index=>$system) {
+                    $result=$globalResults[$index];
+                    if ($result['resultado']==='conflito') $conflicts++;
+                    $stage = 'insert_result';
+                    $this->insertResult($eventId,$system,$expiration,$result);
+                    $results[]=['sistema_id'=>(int)$system['sistema_id'],'cliente_id'=>(int)$system['cliente_id'],'status'=>$result['resultado']];
+                }
+            } else foreach ($systems as $system) {
                 $result=$this->classify($system,$expiration);
-                if ($mode==='write' && (int)$system['sistema_id']===(int)$this->pilot['sistema_id']) {
+                if ($mode==='write' && (int)$system['sistema_id']===(int)($this->pilot['sistema_id'] ?? 0)) {
                     $stage = 'apply_pilot';
                     $result=$this->applyPilot($system,$credentials,$expiration);
                     if ($result['resultado']==='atualizado') $writes++; else if ($result['resultado']==='conflito') $conflicts++;
@@ -300,7 +347,9 @@ final class TopGestorPdoWebhookProcessor implements TopGestorWebhookPersistenceP
                 $this->insertResult($eventId,$system,$expiration,$result);
                 $results[]=['sistema_id'=>(int)$system['sistema_id'],'cliente_id'=>(int)$system['cliente_id'],'status'=>$result['resultado']];
             }
-            $status=$systems===[]?'sem_correspondencia':($mode==='simulate'?'simulado':($conflicts>0?'conflito':'aplicado'));
+            $globalPending = $globalReconciliation && $mode === 'write' && $systems !== [] && $writes === 0
+                && $conflicts === 0 && array_filter($results, static fn(array $r): bool => $r['status'] === 'simulado') !== [];
+            $status=$systems===[]?'sem_correspondencia':($mode==='simulate'||$globalPending?'simulado':($conflicts>0?'conflito':'aplicado'));
             $stage = 'finish_event';
             $this->finishEvent($eventId,$status,count($systems),$writes,$conflicts,null);
             $stage = 'commit';
@@ -356,6 +405,58 @@ final class TopGestorPdoWebhookProcessor implements TopGestorWebhookPersistenceP
     private function hasPriorApplied(int $id,string $binding): bool{$s=$this->pdo->prepare("SELECT 1 FROM topgestor_webhook_eventos WHERE id<>:id AND credential_hmac=:c AND status='aplicado' LIMIT 1");$s->execute(['id'=>$id,'c'=>$binding]);return $s->fetchColumn()!==false;}
     private function matchingSystems(string $u,string $p): array{$s=$this->pdo->prepare('SELECT s.id sistema_id,s.cliente_id,s.vencimento::text,v.versao baseline_versao,v.vencimento::text baseline_vencimento FROM sistemas s JOIN topmaster_sistema_vencimento_versoes v ON v.sistema_id=s.id WHERE s.usuario=:u AND s.senha=:p ORDER BY s.id FOR UPDATE OF s');$s->execute(['u'=>$u,'p'=>$p]);return $s->fetchAll();}
     private function classify(array $s,string $target): array{$current=$s['vencimento'];return ['resultado'=>$current===$target?'sem_alteracao':($current!==null&&$current>$target?'preservado_mais_recente':'simulado'),'versao_resultante'=>null];}
+    private function lockGlobalCredential(string $binding): void
+    {
+        $q=$this->pdo->prepare('SELECT pg_advisory_xact_lock(hashtextextended(:binding,0))');$q->execute(['binding'=>$binding]);
+    }
+    /** @return array{credentials:array{usuario:string,senha:string},expiration:string}|null */
+    private function confirmedRestCustomer(callable $confirmation,int $customerId,string $binding): ?array
+    {
+        $response=$confirmation();$customer=is_array($response)?($response['data']??$response):null;
+        if(!is_array($customer)||filter_var($customer['id']??null,FILTER_VALIDATE_INT)!==$customerId)return null;
+        $credentials=$this->credentials($customer);$expiration=$this->date($customer['data_de_vencimento']??null);
+        if($credentials===null||$expiration===null)return null;
+        $confirmedBinding=hash_hmac('sha256',$credentials['usuario']."\0".$credentials['senha'],$this->credentialHmacKey);
+        return hash_equals($binding,$confirmedBinding)?['credentials'=>$credentials,'expiration'=>$expiration]:null;
+    }
+    /** @return array{0:list<array<string,mixed>>,1:bool} */
+    private function prepareGlobalReconciliation(array $systems,string $binding,int $eventId,string $target): array
+    {
+        $results=[];$blocked=false;
+        foreach($systems as $system){
+            $prior=$this->trustedBaseline((int)$system['sistema_id'],$binding,$eventId);
+            if($prior===null){
+                $results[]=['resultado'=>$system['vencimento']===$target?'sem_alteracao':'simulado','versao_resultante'=>null,'expected_version'=>(int)$system['baseline_versao']];
+                if($system['vencimento']!==$target)$blocked=true;
+                continue;
+            }
+            $expected=(int)($prior['versao_resultante']??$prior['baseline_versao']);
+            if((int)$system['baseline_versao']!==$expected){
+                $results[]=['resultado'=>'conflito','versao_resultante'=>null,'expected_version'=>$expected];
+                $blocked=true;continue;
+            }
+            $results[]=['resultado'=>$system['vencimento']===$target?'sem_alteracao':'simulado','versao_resultante'=>null,'expected_version'=>$expected];
+        }
+        return [$results,$blocked];
+    }
+    private function trustedBaseline(int $systemId,string $binding,int $eventId): ?array
+    {
+        $q=$this->pdo->prepare("SELECT r.baseline_versao,r.versao_resultante FROM topgestor_webhook_resultados r JOIN topgestor_webhook_eventos e ON e.id=r.evento_id WHERE r.sistema_id=:system AND e.credential_hmac=:binding AND e.id<>:event AND r.resultado IN ('simulado','sem_alteracao','preservado_mais_recente','atualizado') ORDER BY e.id DESC,r.id DESC LIMIT 1");
+        $q->execute(['system'=>$systemId,'binding'=>$binding,'event'=>$eventId]);$row=$q->fetch();return is_array($row)?$row:null;
+    }
+    private function applyGlobal(array $s,array $credentials,string $target,int $expectedVersion): array
+    {
+        $q=$this->pdo->prepare('UPDATE sistemas SET vencimento=:target WHERE id=:id AND cliente_id=:client AND usuario=:u AND senha=:p AND vencimento IS NOT DISTINCT FROM :observed AND EXISTS(SELECT 1 FROM topmaster_sistema_vencimento_versoes v WHERE v.sistema_id=sistemas.id AND v.versao=:version AND v.vencimento IS NOT DISTINCT FROM :observed)');
+        $q->bindValue(':target',$target,PDO::PARAM_STR);$q->bindValue(':id',(int)$s['sistema_id'],PDO::PARAM_INT);$q->bindValue(':client',(int)$s['cliente_id'],PDO::PARAM_INT);$q->bindValue(':u',$credentials['usuario'],PDO::PARAM_STR);$q->bindValue(':p',$credentials['senha'],PDO::PARAM_STR);$this->bindNullable($q,':observed',$s['vencimento'],PDO::PARAM_STR);$q->bindValue(':version',$expectedVersion,PDO::PARAM_INT);$q->execute();
+        if($q->rowCount()!==1)return ['resultado'=>'conflito','versao_resultante'=>null];
+        $v=$this->pdo->prepare('SELECT versao FROM topmaster_sistema_vencimento_versoes WHERE sistema_id=:id');$v->execute(['id'=>(int)$s['sistema_id']]);return ['resultado'=>'atualizado','versao_resultante'=>(int)$v->fetchColumn()];
+    }
+    private function recalculateCustomerStatus(array $systems,array $results): void
+    {
+        $ids=[];foreach($systems as $index=>$system){if(($results[$index]['resultado']??null)==='atualizado')$ids[(int)$system['cliente_id']]=true;}
+        $q=$this->pdo->prepare('UPDATE clientes c SET ativo=EXISTS(SELECT 1 FROM sistemas s WHERE s.cliente_id=c.id) AND NOT EXISTS(SELECT 1 FROM sistemas s WHERE s.cliente_id=c.id AND (s.vencimento IS NULL OR s.vencimento<CURRENT_DATE)) WHERE c.id=:id');
+        foreach(array_keys($ids) as $id){$q->execute(['id'=>$id]);}
+    }
     private function applyPilot(array $s,array $credentials,string $target): array
     {if((int)$s['cliente_id']!==(int)$this->pilot['cliente_id']||$s['vencimento']!==$this->pilot['observed_expiration']||$target!==$this->pilot['confirmed_expiration'])return ['resultado'=>'conflito','versao_resultante'=>null];$q=$this->pdo->prepare('UPDATE sistemas SET vencimento=:target WHERE id=:id AND cliente_id=:client AND usuario=:u AND senha=:p AND vencimento IS NOT DISTINCT FROM :observed AND EXISTS(SELECT 1 FROM topmaster_sistema_vencimento_versoes v WHERE v.sistema_id=sistemas.id AND v.versao=:version AND v.vencimento IS NOT DISTINCT FROM :observed)');$q->execute(['target'=>$target,'id'=>(int)$s['sistema_id'],'client'=>(int)$s['cliente_id'],'u'=>$credentials['usuario'],'p'=>$credentials['senha'],'observed'=>$s['vencimento'],'version'=>(int)($s['baseline_versao']??$s['versao_atual']??0)]);if($q->rowCount()!==1)return ['resultado'=>'conflito','versao_resultante'=>null];$v=$this->pdo->prepare('SELECT versao FROM topmaster_sistema_vencimento_versoes WHERE sistema_id=:id');$v->execute(['id'=>(int)$s['sistema_id']]);return ['resultado'=>'atualizado','versao_resultante'=>(int)$v->fetchColumn()];}
     private function insertResult(int $eventId,array $s,string $target,array $result): void

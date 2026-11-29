@@ -74,7 +74,13 @@ try {
                     SELECT MIN(s.vencimento)
                     FROM public.sistemas s
                     WHERE s.cliente_id = c.id
-                ) AS vencimento_principal
+                ) AS vencimento_principal,
+
+                (
+                    SELECT COUNT(*)
+                    FROM public.sistemas s
+                    WHERE s.cliente_id = c.id AND s.vencimento IS NULL
+                ) AS sistemas_pendentes_vencimento
 
             FROM public.clientes c
             ORDER BY c.id DESC
@@ -114,10 +120,16 @@ try {
                 ) AS total_sistemas,
 
                 (
-                    SELECT MAX(s.vencimento)
+                    SELECT MIN(s.vencimento)
                     FROM public.sistemas s
                     WHERE s.cliente_id = c.id
-                ) AS vencimento_principal
+                ) AS vencimento_principal,
+
+                (
+                    SELECT COUNT(*)
+                    FROM public.sistemas s
+                    WHERE s.cliente_id = c.id AND s.vencimento IS NULL
+                ) AS sistemas_pendentes_vencimento
 
             FROM public.clientes c
             WHERE c.revendedor_id = :revendedor_id

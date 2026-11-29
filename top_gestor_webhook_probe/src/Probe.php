@@ -325,6 +325,7 @@ final class TopGestorWebhookProbe
         private readonly ?TopGestorWebhookPersistenceProcessor $persistenceProcessor = null,
         private readonly string $persistenceMode = 'simulate',
         private readonly ?string $persistenceEventHmacKey = null,
+        private readonly bool $globalAutomationEnabled = false,
     ) {
         if (strlen($this->webhookSecret) < 32) throw new InvalidArgumentException('WEBHOOK_SECRET_INVALID');
         if ($this->renewalCapture !== null && $this->renewalCapture->usesKey($this->webhookSecret)) {
@@ -371,13 +372,16 @@ final class TopGestorWebhookProbe
         }
         if ($event !== self::EVENT) { ($this->logger)($safeLog + ['result'=>'event_ignored']); return $this->respond(202, 'EVENT_IGNORED', $requestId); }
         if ($deliveryId === null) { ($this->logger)($safeLog + ['result'=>'delivery_id_missing']); return $this->respond(400, 'DELIVERY_ID_MISSING', $requestId); }
-        if ($customerId !== self::ALLOWED_CUSTOMER_ID) { ($this->logger)($safeLog + ['result'=>'customer_rejected']); return $this->respond(403, 'CUSTOMER_REJECTED', $requestId); }
+        $customerAllowed = $this->globalAutomationEnabled
+            ? preg_match('/\A[1-9][0-9]*\z/', (string)$customerId) === 1
+            : $customerId === self::ALLOWED_CUSTOMER_ID;
+        if (!$customerAllowed) { ($this->logger)($safeLog + ['result'=>'customer_rejected']); return $this->respond(403, 'CUSTOMER_REJECTED', $requestId); }
         $captureMetadata = $this->renewalCapture?->inspect($payload);
         if (!$this->deliveryGuard->claim($deliveryId)) { ($this->logger)($safeLog + ['result'=>'duplicate_ignored']); return $this->respond(200, 'DUPLICATE_IGNORED', $requestId); }
 
         $mainAccessIndicators = null;
         try {
-            $response = $this->apiClient->fetchCustomer(self::ALLOWED_CUSTOMER_ID);
+            $response = $this->apiClient->fetchCustomer((string)$customerId);
             $customer = $response['data'] ?? $response;
             if (!is_array($customer)) throw new RuntimeException('CUSTOMER_RESPONSE_INVALID');
             $apiCustomerId = $this->scalarText($customer['id'] ?? null);
@@ -386,9 +390,12 @@ final class TopGestorWebhookProbe
             $productName = is_array($product) ? $this->scalarText($product['name'] ?? null) : null;
             $expiration = $this->validDate($customer['data_de_vencimento'] ?? null);
             $updatedAt = $this->scalarText($customer['updated_at'] ?? null);
-            if ($apiCustomerId !== self::ALLOWED_CUSTOMER_ID) throw new RuntimeException('API_CUSTOMER_MISMATCH');
+            if ($apiCustomerId !== $customerId) throw new RuntimeException('API_CUSTOMER_MISMATCH');
             if ($this->renewalCapture !== null) $mainAccessIndicators = $this->mainAccessIndicators($customer);
-            if ($productId !== $this->expectedProductId || $productName !== $this->expectedProductName) throw new RuntimeException('MAIN_PRODUCT_NOT_GP');
+            if (!$this->globalAutomationEnabled
+                && ($productId !== $this->expectedProductId || $productName !== $this->expectedProductName)) {
+                throw new RuntimeException('MAIN_PRODUCT_NOT_GP');
+            }
             if ($expiration === null) throw new RuntimeException('MAIN_EXPIRATION_INVALID');
             $changed = $this->baselineExpiration !== null ? $expiration !== $this->baselineExpiration : null;
             $persistenceResult = null;
@@ -396,9 +403,13 @@ final class TopGestorWebhookProbe
                 if ($this->persistenceEventHmacKey === null || strlen($this->persistenceEventHmacKey) < 32) throw new RuntimeException('PERSISTENCE_EVENT_KEY_INVALID');
                 $persistenceResult = $this->persistenceProcessor->process($customer, [
                     'event_key'=>hash_hmac('sha256',$deliveryId,$this->persistenceEventHmacKey),
-                    'customer_id'=>(int)self::ALLOWED_CUSTOMER_ID,
+                    'customer_id'=>(int)$customerId,
                     'occurred_at'=>null,
                     'ordering_trusted'=>false,
+                    'reconcile_current_rest'=>$this->globalAutomationEnabled,
+                    'rest_confirmation'=>$this->globalAutomationEnabled
+                        ? fn (): array => $this->apiClient->fetchCustomer((string)$customerId)
+                        : null,
                 ], $this->persistenceMode);
                 if (($persistenceResult['status']??'falha') === 'falha') throw new RuntimeException('PERSISTENCE_PROCESSING_FAILED');
             }

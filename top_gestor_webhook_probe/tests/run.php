@@ -17,11 +17,14 @@ ok(topGestorRecoveryHasFlag(['--prepare-rest-confirmation'], 'prepare-rest-confi
 final class FakeProbeApi implements TopGestorProbeApiClient
 {
     public int $calls = 0;
+    /** @var list<string> */
+    public array $customerIds = [];
     /** @param array<string, mixed>|Throwable $response */
     public function __construct(private readonly array|Throwable $response) {}
     public function fetchCustomer(string $customerId): array
     {
         $this->calls++;
+        $this->customerIds[] = $customerId;
         if ($this->response instanceof Throwable) throw $this->response;
         return $this->response;
     }
@@ -33,10 +36,10 @@ function ok(bool $condition, string $message): void
     fwrite(STDOUT, 'OK: ' . $message . PHP_EOL);
 }
 
-function fixture(string $productId = '4409', string $productName = 'Sistema GP'): array
+function fixture(string $productId = '4409', string $productName = 'Sistema GP', int $customerId = 143502): array
 {
     return ['success'=>true,'data'=>[
-        'id'=>(int) TopGestorWebhookProbe::ALLOWED_CUSTOMER_ID,'name'=>'PERSONAL_FIXTURE','usuario'=>'USER_FIXTURE','password'=>'PASSWORD_FIXTURE',
+        'id'=>$customerId,'name'=>'PERSONAL_FIXTURE','usuario'=>'USER_FIXTURE','password'=>'PASSWORD_FIXTURE',
         'product'=>['id'=>(int)$productId,'name'=>$productName], 'product_name'=>$productName,
         'data_de_vencimento'=>'2027-02-25','updated_at'=>'2026-11-26T12:34:56Z','accesses'=>[],
     ]];
@@ -67,12 +70,20 @@ function probe(
     string $secret,
     array &$logs,
     ?TopGestorRenewalCapture $capture = null,
+    bool $globalAutomationEnabled = false,
+    ?TopGestorWebhookPersistenceProcessor $persistenceProcessor = null,
+    string $persistenceMode = 'simulate',
+    ?string $persistenceEventHmacKey = null,
 ): TopGestorWebhookProbe
 {
     return new TopGestorWebhookProbe(
         $api, new TopGestorProbeDeliveryGuard($directory, $secret), $secret, '4409', 'Sistema GP', '2027-01-25',
         static function (array $metadata) use (&$logs): void { $logs[] = $metadata; },
         $capture,
+        $persistenceProcessor,
+        $persistenceMode,
+        $persistenceEventHmacKey,
+        $globalAutomationEnabled,
     );
 }
 
@@ -633,6 +644,14 @@ ok($api->calls===1,'duplicidade nao repete REST'); cleanup($dir);
 $dir=directory('foreign');$logs=[];$api=new FakeProbeApi(fixture());$service=probe($api,$dir,$secret,$logs);$foreign=signed($secret,999999,'foreign');
 $result=$service->handle('POST','/webhooks/top-gestor',$jsonHeaders+['X-Hub-Signature-256'=>$foreign['signature']],$foreign['body']);
 ok($result['status']===403,'cliente diferente rejeitado');ok($api->calls===0,'cliente diferente nao consulta API');cleanup($dir);
+
+// Global reconciliation accepts a dynamic customer but remains opt-in.
+$dir=directory('global');$logs=[];$api=new FakeProbeApi(fixture('9999','Sistema OUTRO',999999));$globalProcessor=new FakePilotSimulationProcessor();$service=probe($api,$dir,$secret,$logs,null,true,$globalProcessor,'simulate','TEST_ONLY_EVENT_HMAC_KEY_WITH_32_BYTES');$global=signed($secret,999999,'global');
+$result=$service->handle('POST','/webhooks/top-gestor',$jsonHeaders+['X-Hub-Signature-256'=>$global['signature']],$global['body']);
+ok($result['status']===200,'automacao global habilitada aceita cliente positivo autenticado');
+ok($api->customerIds===['999999'],'automacao global reconcilia pela REST o cliente do evento');
+ok($globalProcessor->calls===1&&($globalProcessor->contexts[0]['reconcile_current_rest']??false)===true&&is_callable($globalProcessor->contexts[0]['rest_confirmation']??null),'webhook global aciona processador com reconciliacao REST atual');
+ok(($result['body']['code']??'')==='PROBE_CONFIRMED','automacao global nao restringe produto ou cliente piloto');cleanup($dir);
 
 // Other event.
 $dir=directory('event');$logs=[];$api=new FakeProbeApi(fixture());$service=probe($api,$dir,$secret,$logs);$other=signed($secret,(int) TopGestorWebhookProbe::ALLOWED_CUSTOMER_ID,'other','renewal.panel_succeeded');

@@ -8,6 +8,8 @@ require_once dirname(__DIR__) . '/src/Probe.php';
 require_once dirname(__DIR__) . '/src/TopGestorPilotSimulation.php';
 require_once dirname(__DIR__) . '/src/TopGestorPilotApplication.php';
 require_once dirname(__DIR__) . '/src/TopGestorControlledRecovery.php';
+define('TOPGESTOR_INDEX_BOOTSTRAP_TEST_ONLY', true);
+require_once dirname(__DIR__) . '/public/index.php';
 
 ok(topGestorRecoveryOption(['--customer=143502'], 'customer') === '143502', 'recovery CLI parses valued options');
 ok(topGestorRecoveryHasFlag(['--prepare-rest-confirmation'], 'prepare-rest-confirmation'), 'recovery CLI parses flags');
@@ -222,6 +224,108 @@ foreach($indicatorCases as [$caseName,$caseFixture,$usuarioPresent,$usuarioFille
     }
     cleanup($dir);
 }
+
+/** @param callable(): mixed $bodyReader @param callable(string): mixed $endpointFactory */
+function pilotBootstrapDiagnosticCode(mixed $enabled, mixed $secret, callable $bodyReader, callable $endpointFactory): string
+{
+    try {
+        topGestorPilotApplicationBootstrap($enabled, $secret, $bodyReader, $endpointFactory);
+        return 'NO_ERROR';
+    } catch (Throwable $exception) {
+        return topGestorPilotApplicationDiagnosticCode($exception);
+    }
+}
+
+$bootstrapDependencyCalls = 0;
+$validBootstrapSecret = 'TEST_ONLY_PILOT_BOOTSTRAP_SECRET_32_BYTES';
+$unusedBodyReader = static function () use (&$bootstrapDependencyCalls): string {
+    $bootstrapDependencyCalls++;
+    return '{}';
+};
+$unusedEndpointFactory = static function (string $secret) use (&$bootstrapDependencyCalls): stdClass {
+    $bootstrapDependencyCalls++;
+    return new stdClass();
+};
+ok(
+    pilotBootstrapDiagnosticCode('0', $validBootstrapSecret, $unusedBodyReader, $unusedEndpointFactory)
+        === 'PILOT_APPLICATION_DISABLED' && $bootstrapDependencyCalls === 0,
+    'bootstrap diagnostica endpoint desativado sem iniciar dependencias',
+);
+ok(
+    pilotBootstrapDiagnosticCode('1', false, $unusedBodyReader, $unusedEndpointFactory)
+        === 'PILOT_APPLICATION_SECRET_MISSING' && $bootstrapDependencyCalls === 0,
+    'bootstrap diagnostica segredo ausente sem iniciar dependencias',
+);
+ok(
+    pilotBootstrapDiagnosticCode('1', 'short-secret', $unusedBodyReader, $unusedEndpointFactory)
+        === 'PILOT_APPLICATION_SECRET_TOO_SHORT' && $bootstrapDependencyCalls === 0,
+    'bootstrap diagnostica segredo curto sem iniciar dependencias',
+);
+ok(
+    pilotBootstrapDiagnosticCode('1', $validBootstrapSecret."\n", $unusedBodyReader, $unusedEndpointFactory)
+        === 'PILOT_APPLICATION_SECRET_INVALID_FORMAT' && $bootstrapDependencyCalls === 0,
+    'bootstrap diagnostica whitespace no segredo sem iniciar dependencias',
+);
+
+$bodyUnavailableCalls = 0;
+$bodyUnavailableCode = pilotBootstrapDiagnosticCode(
+    '1',
+    $validBootstrapSecret,
+    static function () use (&$bodyUnavailableCalls): false {
+        $bodyUnavailableCalls++;
+        return false;
+    },
+    static function (string $secret) use (&$bodyUnavailableCalls): stdClass {
+        $bodyUnavailableCalls += 100;
+        return new stdClass();
+    },
+);
+ok(
+    $bodyUnavailableCode === 'PILOT_APPLICATION_BODY_UNAVAILABLE' && $bodyUnavailableCalls === 1,
+    'bootstrap diagnostica corpo indisponivel sem construir endpoint',
+);
+
+$endpointInitCalls = 0;
+$endpointInitCode = pilotBootstrapDiagnosticCode(
+    '1',
+    $validBootstrapSecret,
+    static function () use (&$endpointInitCalls): string {
+        $endpointInitCalls++;
+        return '{}';
+    },
+    static function (string $secret) use (&$endpointInitCalls): never {
+        $endpointInitCalls++;
+        throw new RuntimeException('PRIVATE_ENDPOINT_INIT_MESSAGE');
+    },
+);
+ok(
+    $endpointInitCode === 'PILOT_APPLICATION_ENDPOINT_INIT_FAILED' && $endpointInitCalls === 2,
+    'bootstrap sanitiza falha de construcao sem executar aplicacao',
+);
+ok(
+    topGestorPilotApplicationDiagnosticCode(new RuntimeException('PRIVATE_INTERNAL_MESSAGE'))
+        === 'PILOT_APPLICATION_ENDPOINT_INIT_FAILED',
+    'diagnostico nao retorna mensagem interna desconhecida',
+);
+
+$successfulBootstrapCalls = 0;
+$successfulBootstrap = topGestorPilotApplicationBootstrap(
+    '1',
+    $validBootstrapSecret,
+    static function () use (&$successfulBootstrapCalls): string {
+        $successfulBootstrapCalls++;
+        return '{}';
+    },
+    static function (string $secret) use (&$successfulBootstrapCalls): stdClass {
+        $successfulBootstrapCalls++;
+        return new stdClass();
+    },
+);
+ok(
+    $successfulBootstrapCalls === 2 && $successfulBootstrap['body'] === '{}'
+        && $successfulBootstrap['endpoint'] instanceof stdClass,
+    'bootstrap valido apenas prepara endpoint e nao aciona caminho de escrita',
+);
 
 final class FakePilotSimulationProcessor implements TopGestorWebhookPersistenceProcessor
 {

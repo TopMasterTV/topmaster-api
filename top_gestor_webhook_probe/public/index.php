@@ -7,6 +7,63 @@ require_once dirname(__DIR__) . '/src/TopGestorConnectionDiagnostic.php';
 require_once dirname(__DIR__) . '/src/Probe.php';
 require_once dirname(__DIR__) . '/src/TopGestorPilotSimulation.php';
 require_once dirname(__DIR__) . '/src/TopGestorPilotApplication.php';
+
+/**
+ * @param callable(): mixed $bodyReader
+ * @param callable(string): mixed $endpointFactory
+ * @return array{endpoint:mixed,body:string}
+ */
+function topGestorPilotApplicationBootstrap(
+    mixed $enabled,
+    mixed $secret,
+    callable $bodyReader,
+    callable $endpointFactory,
+): array {
+    if ($enabled !== '1') {
+        throw new RuntimeException('PILOT_APPLICATION_DISABLED');
+    }
+    if (!is_string($secret)) {
+        throw new RuntimeException('PILOT_APPLICATION_SECRET_MISSING');
+    }
+    if (strlen($secret) < 32) {
+        throw new RuntimeException('PILOT_APPLICATION_SECRET_TOO_SHORT');
+    }
+    if (preg_match('/\s/', $secret) !== 0) {
+        throw new RuntimeException('PILOT_APPLICATION_SECRET_INVALID_FORMAT');
+    }
+
+    $rawBody = $bodyReader();
+    if (!is_string($rawBody)) {
+        throw new RuntimeException('PILOT_APPLICATION_BODY_UNAVAILABLE');
+    }
+
+    try {
+        $endpoint = $endpointFactory($secret);
+    } catch (Throwable) {
+        throw new RuntimeException('PILOT_APPLICATION_ENDPOINT_INIT_FAILED');
+    }
+
+    return ['endpoint'=>$endpoint, 'body'=>$rawBody];
+}
+
+function topGestorPilotApplicationDiagnosticCode(Throwable $exception): string
+{
+    $allowed = [
+        'PILOT_APPLICATION_DISABLED',
+        'PILOT_APPLICATION_SECRET_MISSING',
+        'PILOT_APPLICATION_SECRET_TOO_SHORT',
+        'PILOT_APPLICATION_SECRET_INVALID_FORMAT',
+        'PILOT_APPLICATION_BODY_UNAVAILABLE',
+        'PILOT_APPLICATION_ENDPOINT_INIT_FAILED',
+    ];
+    $message = $exception->getMessage();
+    return in_array($message, $allowed, true) ? $message : 'PILOT_APPLICATION_ENDPOINT_INIT_FAILED';
+}
+
+if (defined('TOPGESTOR_INDEX_BOOTSTRAP_TEST_ONLY') && TOPGESTOR_INDEX_BOOTSTRAP_TEST_ONLY === true) {
+    return;
+}
+
 header('Content-Type: application/json; charset=utf-8');
 $method = strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? 'GET'));
 $path = (string) (parse_url((string) ($_SERVER['REQUEST_URI'] ?? '/'), PHP_URL_PATH) ?: '/');
@@ -106,55 +163,55 @@ if ($method === 'POST' && $path === TopGestorPilotSimulationEndpoint::PATH) {
 }
 if ($method === 'POST' && $path === TopGestorPilotApplicationEndpoint::PATH) {
     try {
-        if (getenv('TOPGESTOR_PILOT_APPLICATION_ENABLED') !== '1') {
-            throw new RuntimeException('PILOT_APPLICATION_DISABLED');
-        }
-        $applicationSecret = getenv('TOPGESTOR_PILOT_APPLICATION_SECRET');
         $applicationMode = getenv('TOPGESTOR_PILOT_APPLICATION_MODE') ?: 'disabled';
         $persistenceMode = getenv('TOPGESTOR_PERSISTENCE_MODE') ?: TopGestorPostgresProcessor::MODE_SIMULATE;
-        if (!is_string($applicationSecret)) throw new RuntimeException('PILOT_APPLICATION_CONFIGURATION_INVALID');
-        $rawApplicationBody = file_get_contents('php://input');
-        if (!is_string($rawApplicationBody)) throw new RuntimeException('REQUEST_BODY_UNAVAILABLE');
-        $applicationEndpoint = new TopGestorPilotApplicationEndpoint(
-            $applicationSecret,
-            static function (): array {
-                $databaseUrl = getenv('TOPGESTOR_DATABASE_URL');
-                $apiToken = getenv('TOPGESTOR_API_TOKEN');
-                $credentialKey = getenv('TOPGESTOR_CREDENTIAL_HMAC_KEY');
-                $eventKey = getenv('TOPGESTOR_EVENT_HMAC_KEY');
-                if (!is_string($databaseUrl) || trim($databaseUrl) === ''
-                    || !is_string($apiToken) || trim($apiToken) === ''
-                    || !is_string($credentialKey) || !is_string($eventKey)) {
-                    throw new RuntimeException('PILOT_APPLICATION_CONFIGURATION_INVALID');
-                }
-                $processor = new TopGestorPdoWebhookProcessor(
-                    TopGestorRestrictedPdoFactory::connect(trim($databaseUrl)),
-                    $credentialKey,
-                    [
-                        'sistema_id'=>TopGestorControlledPilotApplicationService::SYSTEM_ID,
-                        'cliente_id'=>TopGestorControlledPilotApplicationService::CLIENT_ID,
-                        'observed_expiration'=>TopGestorControlledPilotApplicationService::OBSERVED_EXPIRATION,
-                        'confirmed_expiration'=>TopGestorControlledPilotApplicationService::CONFIRMED_EXPIRATION,
-                    ],
-                );
-                return (new TopGestorControlledPilotApplicationService(
-                    new TopGestorProbeCurlApiClient(trim($apiToken)),
-                    static fn (string $deliveryHmac, array $customer): array =>
-                        $processor->recoverConfirmedSimulation($deliveryHmac, $customer),
-                    $eventKey,
-                ))->apply();
-            },
+        $bootstrap = topGestorPilotApplicationBootstrap(
+            getenv('TOPGESTOR_PILOT_APPLICATION_ENABLED'),
+            getenv('TOPGESTOR_PILOT_APPLICATION_SECRET'),
+            static fn (): string|false => file_get_contents('php://input'),
+            static fn (string $secret): TopGestorPilotApplicationEndpoint => new TopGestorPilotApplicationEndpoint(
+                $secret,
+                static function (): array {
+                    $databaseUrl = getenv('TOPGESTOR_DATABASE_URL');
+                    $apiToken = getenv('TOPGESTOR_API_TOKEN');
+                    $credentialKey = getenv('TOPGESTOR_CREDENTIAL_HMAC_KEY');
+                    $eventKey = getenv('TOPGESTOR_EVENT_HMAC_KEY');
+                    if (!is_string($databaseUrl) || trim($databaseUrl) === ''
+                        || !is_string($apiToken) || trim($apiToken) === ''
+                        || !is_string($credentialKey) || !is_string($eventKey)) {
+                        throw new RuntimeException('PILOT_APPLICATION_CONFIGURATION_INVALID');
+                    }
+                    $processor = new TopGestorPdoWebhookProcessor(
+                        TopGestorRestrictedPdoFactory::connect(trim($databaseUrl)),
+                        $credentialKey,
+                        [
+                            'sistema_id'=>TopGestorControlledPilotApplicationService::SYSTEM_ID,
+                            'cliente_id'=>TopGestorControlledPilotApplicationService::CLIENT_ID,
+                            'observed_expiration'=>TopGestorControlledPilotApplicationService::OBSERVED_EXPIRATION,
+                            'confirmed_expiration'=>TopGestorControlledPilotApplicationService::CONFIRMED_EXPIRATION,
+                        ],
+                    );
+                    return (new TopGestorControlledPilotApplicationService(
+                        new TopGestorProbeCurlApiClient(trim($apiToken)),
+                        static fn (string $deliveryHmac, array $customer): array =>
+                            $processor->recoverConfirmedSimulation($deliveryHmac, $customer),
+                        $eventKey,
+                    ))->apply();
+                },
+            ),
         );
+        $applicationEndpoint = $bootstrap['endpoint'];
+        $rawApplicationBody = $bootstrap['body'];
         $applicationResponse = $applicationEndpoint->handle(
             $method, $path, $safeHeaders, $rawApplicationBody, $applicationMode, $persistenceMode,
         );
         header('Cache-Control: no-store');
         http_response_code($applicationResponse['status']);
         echo json_encode($applicationResponse['body'], JSON_UNESCAPED_SLASHES);
-    } catch (Throwable) {
+    } catch (Throwable $exception) {
         header('Cache-Control: no-store');
         http_response_code(503);
-        echo json_encode(['status'=>'falha','code'=>'PILOT_APPLICATION_UNAVAILABLE',
+        echo json_encode(['status'=>'falha','code'=>topGestorPilotApplicationDiagnosticCode($exception),
             'customer_id'=>143502,'client_id'=>470,'system_id'=>753,'writes_executed'=>0], JSON_UNESCAPED_SLASHES);
     }
     exit;

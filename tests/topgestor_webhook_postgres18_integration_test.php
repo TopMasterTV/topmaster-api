@@ -200,11 +200,14 @@ $workerOutput=stream_get_contents($workerPipes[1]);$workerError=stream_get_conte
 $workerFinalStatus=proc_get_status($worker);$workerCloseExit=proc_close($worker);$workerExit=(($workerFinalStatus['running']??true)===false&&(int)($workerFinalStatus['exitcode']??-1)>=0)?(int)$workerFinalStatus['exitcode']:$workerCloseExit;
 topgestorPgOk($workerExit===0&&$workerError===''&&is_string($workerOutput),'processador concorrente conclui depois da liberacao do lock manual');
 $concurrentResult=json_decode((string)$workerOutput,true);
-topgestorPgResultOk(is_array($concurrentResult)&&$concurrentResult['status']==='conflito'&&$concurrentResult['writes_executed']===0,'alteracao manual concorrente vence e processador global registra conflito sem escrita parcial',is_array($concurrentResult)?$concurrentResult:[]);
-$concurrentRows=$pdo->query('SELECT s.id,s.vencimento::text,v.versao FROM sistemas s JOIN topmaster_sistema_vencimento_versoes v ON v.sistema_id=s.id WHERE s.id IN (1300,1301) ORDER BY s.id')->fetchAll();
-topgestorPgOk($concurrentRows[0]['vencimento']==='2099-04-01'&&(int)$concurrentRows[0]['versao']===2&&$concurrentRows[1]['vencimento']==='2099-03-01'&&(int)$concurrentRows[1]['versao']===1,'concorrencia preserva alteracao manual e impede atualizacao parcial do segundo cliente');
-$concurrentEvent=$pdo->query("SELECT status,total_atualizados,total_conflitos FROM topgestor_webhook_eventos WHERE delivery_hmac='".hash('sha256','concurrent-apply')."'")->fetch();
-topgestorPgOk(is_array($concurrentEvent)&&$concurrentEvent['status']==='conflito'&&(int)$concurrentEvent['total_atualizados']===0&&(int)$concurrentEvent['total_conflitos']===1,'evento concorrente persiste auditoria do conflito sem atualizacoes');
+topgestorPgResultOk(is_array($concurrentResult)&&$concurrentResult['status']==='falha'&&($concurrentResult['code']??null)==='PERSISTENCE_TRANSACTION_FAILED'&&($concurrentResult['stage']??null)==='apply_global_system'&&$concurrentResult['writes_executed']===0&&array_key_exists('sqlstate',$concurrentResult)&&$concurrentResult['sqlstate']===null,'conflito tardio retorna falha transacional exata sem escrita',is_array($concurrentResult)?$concurrentResult:[]);
+$concurrentRows=$pdo->query('SELECT s.id,s.vencimento::text,v.versao,v.origem FROM sistemas s JOIN topmaster_sistema_vencimento_versoes v ON v.sistema_id=s.id WHERE s.id IN (1300,1301) ORDER BY s.id')->fetchAll();
+topgestorPgOk(count($concurrentRows)===2&&$concurrentRows[0]['vencimento']==='2099-04-01'&&(int)$concurrentRows[0]['versao']===2&&$concurrentRows[0]['origem']==='manual'&&$concurrentRows[1]['vencimento']==='2099-03-01'&&(int)$concurrentRows[1]['versao']===1,'concorrencia confirma alteracao manual e impede atualizacao parcial de qualquer sistema');
+$concurrentDelivery=hash('sha256','concurrent-apply');
+$concurrentEventCount=$pdo->prepare('SELECT COUNT(*) FROM topgestor_webhook_eventos WHERE delivery_hmac=:delivery');$concurrentEventCount->execute(['delivery'=>$concurrentDelivery]);
+topgestorPgOk((int)$concurrentEventCount->fetchColumn()===0,'rollback remove evento da tentativa concorrente');
+$concurrentHistoryCount=$pdo->prepare('SELECT COUNT(*) FROM topgestor_webhook_resultados r JOIN topgestor_webhook_eventos e ON e.id=r.evento_id WHERE e.delivery_hmac=:delivery');$concurrentHistoryCount->execute(['delivery'=>$concurrentDelivery]);
+topgestorPgOk((int)$concurrentHistoryCount->fetchColumn()===0,'rollback remove historico da tentativa concorrente');
 
 $pdo->exec("INSERT INTO clientes(id,nome) VALUES(1100,'ROLLBACK'); INSERT INTO sistemas(id,cliente_id,usuario,senha,vencimento,marcador) VALUES(1100,1100,'ROLLBACK_USER_FIXTURE','ROLLBACK_PASSWORD_FIXTURE','2027-01-01','rollback')");
 $rollbackMain=['usuario'=>'ROLLBACK_USER_FIXTURE','password'=>'ROLLBACK_PASSWORD_FIXTURE','data_de_vencimento'=>'2027-04-01'];

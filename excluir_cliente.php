@@ -1,65 +1,72 @@
 <?php
-header("Content-Type: application/json");
 
-/* =========================
-   RECEBE DADOS
-   ========================= */
-$id = $_POST['id'] ?? null;
+declare(strict_types=1);
 
-if (!$id) {
+header('Content-Type: application/json; charset=UTF-8');
+
+require_once __DIR__ . '/excluir_cliente_service.php';
+
+function responderExclusaoCliente(int $status, bool $success, string $message): never
+{
+    http_response_code($status);
     echo json_encode([
-        "success" => false,
-        "message" => "ID do cliente não informado"
-    ]);
+        'success' => $success,
+        'message' => $message,
+    ], JSON_UNESCAPED_SLASHES);
     exit;
 }
 
-/* =========================
-   CONEXÃO COM BANCO
-   ========================= */
-$DATABASE_URL = getenv("DATABASE_URL");
-
-if (!$DATABASE_URL) {
-    echo json_encode([
-        "success" => false,
-        "message" => "DATABASE_URL não definida"
-    ]);
-    exit;
+if (($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'POST') {
+    header('Allow: POST');
+    responderExclusaoCliente(405, false, 'Metodo nao permitido');
 }
 
-$db = parse_url($DATABASE_URL);
+$clienteId = filter_var(
+    $_POST['id'] ?? null,
+    FILTER_VALIDATE_INT,
+    ['options' => ['min_range' => 1]]
+);
+if ($clienteId === false) {
+    responderExclusaoCliente(400, false, 'ID do cliente invalido');
+}
+
+$databaseUrl = getenv('DATABASE_URL');
+$db = is_string($databaseUrl) && $databaseUrl !== '' ? parse_url($databaseUrl) : false;
+if (!is_array($db)
+    || !isset($db['host'], $db['path'], $db['user'], $db['pass'])
+    || ltrim((string)$db['path'], '/') === '') {
+    error_log('excluir_cliente: DATABASE_URL ausente ou invalida');
+    responderExclusaoCliente(500, false, 'Erro interno ao excluir cliente');
+}
 
 try {
     $pdo = new PDO(
-        "pgsql:host={$db['host']};port=" . ($db['port'] ?? 5432) . ";dbname=" . ltrim($db['path'], '/') . ";sslmode=require",
-        $db['user'],
-        $db['pass'],
-        [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]
+        sprintf(
+            'pgsql:host=%s;port=%d;dbname=%s;sslmode=require',
+            (string)$db['host'],
+            (int)($db['port'] ?? 5432),
+            ltrim((string)$db['path'], '/')
+        ),
+        (string)$db['user'],
+        (string)$db['pass'],
+        [
+            PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+            PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+        ]
     );
-} catch (Exception $e) {
-    echo json_encode([
-        "success" => false,
-        "message" => "Erro ao conectar ao banco"
-    ]);
-    exit;
-}
 
-/* =========================
-   EXCLUI CLIENTE
-   ========================= */
-try {
-    $stmt = $pdo->prepare("DELETE FROM clientes WHERE id = :id");
-    $stmt->execute([
-        ':id' => $id
-    ]);
+    if (!excluirClienteFisicamente($pdo, (int)$clienteId)) {
+        responderExclusaoCliente(404, false, 'Cliente nao encontrado');
+    }
 
-    echo json_encode([
-        "success" => true,
-        "message" => "Cliente excluído com sucesso"
-    ]);
-} catch (Exception $e) {
-    echo json_encode([
-        "success" => false,
-        "message" => "Erro ao excluir cliente"
-    ]);
+    responderExclusaoCliente(200, true, 'Cliente excluido com sucesso');
+} catch (Throwable $e) {
+    $sqlState = $e instanceof PDOException ? (string)$e->getCode() : 'n/a';
+    error_log(sprintf(
+        'excluir_cliente: falha cliente_id=%d sqlstate=%s tipo=%s',
+        (int)$clienteId,
+        preg_match('/\A[A-Z0-9]{5}\z/', $sqlState) === 1 ? $sqlState : 'n/a',
+        get_class($e)
+    ));
+    responderExclusaoCliente(500, false, 'Erro ao excluir cliente');
 }

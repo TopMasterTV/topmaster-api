@@ -17,11 +17,15 @@ php -l top_gestor_webhook_probe/src/TopGestorPostgresProcessor.php
 php -l top_gestor_webhook_probe/src/TopGestorControlledRecovery.php
 php -l top_gestor_webhook_probe/public/index.php
 php -l top_gestor_webhook_probe/tests/run.php
+php -l excluir_cliente.php
+php -l excluir_cliente_service.php
 php -l tests/topmaster_sistema_vencimento_versoes_postgres18_integration_test.php
 php -l tests/topgestor_webhook_postgres18_integration_test.php
+php -l tests/excluir_cliente_topgestor_postgres18_integration_test.php
 
 php top_gestor_webhook_probe/tests/run.php
 php tests/topmaster_sistema_vencimento_versoes_postgres18_integration_test.php
 php tests/topgestor_webhook_postgres18_integration_test.php
+php tests/excluir_cliente_topgestor_postgres18_integration_test.php
 
 exec php -S "0.0.0.0:${PORT:-10000}" -t tests/topgestor_render/public

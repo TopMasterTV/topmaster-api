@@ -2,6 +2,7 @@ tests/*
 !tests/topgestor_render/
 !tests/topgestor_render/**
 !tests/topgestor_webhook_postgres18_integration_test.php
+!tests/topgestor_additional_sync_postgres18_integration_test.php
 !tests/topmaster_sistema_vencimento_versoes_postgres18_integration_test.php
 !tests/excluir_cliente_topgestor_postgres18_integration_test.php
 !tests/atualizacao_automatica_postgres18_integration_test.php
@@ -22,6 +23,7 @@ migrations/*
 !migrations/017_criar_topgestor_webhook_eventos.sql
 !migrations/018_desvincular_historico_topgestor.sql
 !migrations/019_configurar_exclusoes_atualizacao_automatica.sql
+!migrations/020_criar_topgestor_sincronizacoes_adicionais.sql
 alterar_tabela_clientes_admin.php
 atualizar_clientes_admin_padrao.php
 criar_tabela_admins.php

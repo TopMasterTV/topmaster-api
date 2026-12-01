@@ -6,7 +6,10 @@ RUN apk add --no-cache curl-dev postgresql-dev \
 WORKDIR /app
 COPY top_gestor_webhook_probe/src /app/src
 COPY top_gestor_webhook_probe/public /app/public
+COPY top_gestor_webhook_probe/bin /app/bin
 COPY top_gestor_webhook_probe/tests /app/tests
+COPY sistema_vencimento_persistencia.php /app/sistema_vencimento_persistencia.php
+COPY atualizacao_automatica_executor.php /app/atualizacao_automatica_executor.php
 
 RUN php -l /app/src/Probe.php \
     && php -l /app/src/TopGestorConnectionDiagnostic.php \
@@ -15,6 +18,11 @@ RUN php -l /app/src/Probe.php \
     && php -l /app/public/index.php \
     && php -l /app/src/TopGestorPostgresProcessor.php \
     && php -l /app/src/TopGestorControlledRecovery.php \
+    && php -l /app/src/TopGestorAdditionalSyncQueue.php \
+    && php -l /app/src/TopGestorAdditionalSyncWorker.php \
+    && php -l /app/bin/process_additional_sync.php \
+    && php -l /app/sistema_vencimento_persistencia.php \
+    && php -l /app/atualizacao_automatica_executor.php \
     && php -l /app/tests/run.php \
     && php /app/tests/run.php \
     && rm -rf /app/tests

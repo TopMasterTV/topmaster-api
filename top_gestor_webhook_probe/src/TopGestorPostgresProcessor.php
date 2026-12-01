@@ -350,6 +350,13 @@ final class TopGestorPdoWebhookProcessor implements TopGestorWebhookPersistenceP
                 $this->insertResult($eventId,$system,$expiration,$result);
                 $results[]=['sistema_id'=>(int)$system['sistema_id'],'cliente_id'=>(int)$system['cliente_id'],'status'=>$result['resultado']];
             }
+            if ($mode === 'write' && !$globalReconciliation && $writes > 0) {
+                $stage = 'recalculate_pilot_customer';
+                $this->recalculateCustomerIds(array_values(array_unique(array_map(
+                    static fn(array $result): int => (int)$result['cliente_id'],
+                    array_filter($results, static fn(array $result): bool => $result['status'] === 'atualizado')
+                ))));
+            }
             $globalPending = $globalReconciliation && $mode === 'write' && $systems !== [] && $writes === 0
                 && $conflicts === 0 && array_filter($results, static fn(array $r): bool => $r['status'] === 'simulado') !== [];
             $status=$systems===[]?'sem_correspondencia':($mode==='simulate'||$globalPending?'simulado':($conflicts>0?'conflito':'aplicado'));
@@ -382,7 +389,9 @@ final class TopGestorPdoWebhookProcessor implements TopGestorWebhookPersistenceP
             $targets->execute(['evento'=>(int)$event['id']]);$targetRows=$targets->fetchAll();$writes=0;
             $stage='set_recovery_origin';
             $this->pdo->exec("SET LOCAL topmaster.vencimento_origem = 'topgestor'");
-            foreach($targetRows as $target){if((int)$target['sistema_id']!==(int)$this->pilot['sistema_id'])continue;$target['vencimento']=$target['baseline_vencimento'];$stage='apply_recovery_pilot';$result=$this->applyPilot($target,$credentials,$expiration);if($result['resultado']==='atualizado')$writes++;$stage='update_recovery_result';$updateResult=$this->pdo->prepare('UPDATE topgestor_webhook_resultados SET resultado=:resultado,versao_resultante=:versao,aplicado_em=CASE WHEN :resultado2=\'atualizado\' THEN clock_timestamp() ELSE NULL END WHERE evento_id=:evento AND sistema_id=:sistema');$updateResult->bindValue(':resultado',$result['resultado'],PDO::PARAM_STR);$this->bindNullable($updateResult,':versao',$result['versao_resultante'],PDO::PARAM_INT);$updateResult->bindValue(':resultado2',$result['resultado'],PDO::PARAM_STR);$updateResult->bindValue(':evento',(int)$event['id'],PDO::PARAM_INT);$updateResult->bindValue(':sistema',(int)$target['sistema_id'],PDO::PARAM_INT);$updateResult->execute();}
+            $updatedClientIds=[];
+            foreach($targetRows as $target){if((int)$target['sistema_id']!==(int)$this->pilot['sistema_id'])continue;$target['vencimento']=$target['baseline_vencimento'];$stage='apply_recovery_pilot';$result=$this->applyPilot($target,$credentials,$expiration);if($result['resultado']==='atualizado'){$writes++;$updatedClientIds[]=(int)$target['cliente_id'];}$stage='update_recovery_result';$updateResult=$this->pdo->prepare('UPDATE topgestor_webhook_resultados SET resultado=:resultado,versao_resultante=:versao,aplicado_em=CASE WHEN :resultado2=\'atualizado\' THEN clock_timestamp() ELSE NULL END WHERE evento_id=:evento AND sistema_id=:sistema');$updateResult->bindValue(':resultado',$result['resultado'],PDO::PARAM_STR);$this->bindNullable($updateResult,':versao',$result['versao_resultante'],PDO::PARAM_INT);$updateResult->bindValue(':resultado2',$result['resultado'],PDO::PARAM_STR);$updateResult->bindValue(':evento',(int)$event['id'],PDO::PARAM_INT);$updateResult->bindValue(':sistema',(int)$target['sistema_id'],PDO::PARAM_INT);$updateResult->execute();}
+            if($updatedClientIds!==[]){$stage='recalculate_recovery_customer';$this->recalculateCustomerIds(array_values(array_unique($updatedClientIds)));}
             $stage='finish_recovery_event';
             $this->finishEvent((int)$event['id'],$writes===1?'aplicado':'conflito',count($targetRows),$writes,$writes===1?0:1,$writes===1?null:'RECOVERY_BASELINE_CONFLICT');
             $stage='commit_recovery';
@@ -458,8 +467,12 @@ final class TopGestorPdoWebhookProcessor implements TopGestorWebhookPersistenceP
     private function recalculateCustomerStatus(array $systems,array $results): void
     {
         $ids=[];foreach($systems as $index=>$system){if(($results[$index]['resultado']??null)==='atualizado')$ids[(int)$system['cliente_id']]=true;}
-        $q=$this->pdo->prepare('UPDATE clientes c SET ativo=EXISTS(SELECT 1 FROM sistemas s WHERE s.cliente_id=c.id) AND NOT EXISTS(SELECT 1 FROM sistemas s WHERE s.cliente_id=c.id AND (s.vencimento IS NULL OR s.vencimento<CURRENT_DATE)) WHERE c.id=:id');
-        foreach(array_keys($ids) as $id){$q->execute(['id'=>$id]);}
+        $this->recalculateCustomerIds(array_keys($ids));
+    }
+    private function recalculateCustomerIds(array $ids): void
+    {
+        $q=$this->pdo->prepare('UPDATE clientes c SET vencimento=(SELECT MIN(s.vencimento) FROM sistemas s WHERE s.cliente_id=c.id), ativo=EXISTS(SELECT 1 FROM sistemas s WHERE s.cliente_id=c.id) AND NOT EXISTS(SELECT 1 FROM sistemas s WHERE s.cliente_id=c.id AND (s.vencimento IS NULL OR s.vencimento<CURRENT_DATE)) WHERE c.id=:id');
+        foreach($ids as $id){$q->execute(['id'=>$id]);}
     }
     private function applyPilot(array $s,array $credentials,string $target): array
     {if((int)$s['cliente_id']!==(int)$this->pilot['cliente_id']||$s['vencimento']!==$this->pilot['observed_expiration']||$target!==$this->pilot['confirmed_expiration'])return ['resultado'=>'conflito','versao_resultante'=>null];$q=$this->pdo->prepare('UPDATE sistemas SET vencimento=:target WHERE id=:id AND cliente_id=:client AND usuario=:u AND senha=:p AND vencimento IS NOT DISTINCT FROM :observed AND EXISTS(SELECT 1 FROM topmaster_sistema_vencimento_versoes v WHERE v.sistema_id=sistemas.id AND v.versao=:version AND v.vencimento IS NOT DISTINCT FROM :observed)');$q->execute(['target'=>$target,'id'=>(int)$s['sistema_id'],'client'=>(int)$s['cliente_id'],'u'=>$credentials['usuario'],'p'=>$credentials['senha'],'observed'=>$s['vencimento'],'version'=>(int)($s['baseline_versao']??$s['versao_atual']??0)]);if($q->rowCount()!==1)return ['resultado'=>'conflito','versao_resultante'=>null];$v=$this->pdo->prepare('SELECT versao FROM topmaster_sistema_vencimento_versoes WHERE sistema_id=:id');$v->execute(['id'=>(int)$s['sistema_id']]);return ['resultado'=>'atualizado','versao_resultante'=>(int)$v->fetchColumn()];}

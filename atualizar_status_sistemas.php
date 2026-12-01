@@ -1,6 +1,7 @@
 <?php
 header("Content-Type: application/json");
 date_default_timezone_set("America/Sao_Paulo");
+require_once __DIR__ . '/sistema_vencimento_persistencia.php';
 
 $cliente_id = $_REQUEST['cliente_id'] ?? '';
 $limit = intval($_REQUEST['limit'] ?? 500);
@@ -32,16 +33,18 @@ try {
 
     if ($cliente_id !== '') {
         $stmt = $pdo->prepare("
-            SELECT *
-            FROM public.sistemas
+            SELECT s.*, v.versao AS baseline_versao
+            FROM public.sistemas s
+            INNER JOIN public.topmaster_sistema_vencimento_versoes v ON v.sistema_id=s.id
             WHERE cliente_id = :cliente_id
             ORDER BY id ASC
         ");
         $stmt->execute([':cliente_id' => $cliente_id]);
     } else {
         $stmt = $pdo->prepare("
-            SELECT *
-            FROM public.sistemas
+            SELECT s.*, v.versao AS baseline_versao
+            FROM public.sistemas s
+            INNER JOIN public.topmaster_sistema_vencimento_versoes v ON v.sistema_id=s.id
             ORDER BY id ASC
             LIMIT :limit
         ");
@@ -125,29 +128,25 @@ try {
             $status = ($vencimento >= date("Y-m-d")) ? "Active" : "Expired";
         }
 
-        $update = $pdo->prepare("
-            UPDATE public.sistemas
-            SET
-                status = :status,
-                exp_date = :exp_date,
-                vencimento = :vencimento
-            WHERE id = :id
-        ");
+        $pdo->beginTransaction();
+        try {
+            $aplicacao=SistemaVencimentoPersistencia::aplicarEmTransacao($pdo,[
+                'sistema_id'=>(int)$id,'cliente_id'=>(int)$s['cliente_id'],
+                'versao'=>(int)$s['baseline_versao'],'vencimento'=>$s['vencimento']??null,
+            ],['status'=>$status,'exp_date'=>$exp_date,'vencimento'=>$vencimento],'manual');
+            $pdo->commit();
+        } catch (Throwable $e) {
+            if($pdo->inTransaction())$pdo->rollBack();
+            $aplicacao=['status'=>'falha'];
+        }
 
-        $update->execute([
-            ':status' => $status,
-            ':exp_date' => $exp_date,
-            ':vencimento' => $vencimento,
-            ':id' => $id
-        ]);
-
-        $atualizados++;
+        if($aplicacao['status']==='atualizado')$atualizados++;else$falhas++;
 
         $detalhes[] = [
             "id" => (int)$id,
             "cliente_id" => (int)$s['cliente_id'],
             "nome_sistema" => $s['nome_sistema'] ?? '',
-            "status" => "atualizado",
+            "status" => $aplicacao['status'],
             "status_salvo" => $status,
             "exp_date" => $exp_date,
             "vencimento_antigo" => $s['vencimento'] ?? null,

@@ -10,7 +10,7 @@ final class StoreFake implements AtualizacaoAutomaticaExecutorStore{
  public function registrarPendencias(int $c,string $g,array $ids,string $m):void{foreach($ids as $id)$this->pendencias[$id]=$m;}
  public function automacaoAtiva(int $v):bool{return $this->ativa[$this->checks++]??true;}
  public function resolverPendencia(int $id):void{$this->resolvidas[]=$id;unset($this->pendencias[$id]);}
- public function registrarResultado(int $c,array $s,array $r):void{$this->resultados[]=[$s,$r];}
+ public function registrarResultado(int $c,array $s,array $r):array{$this->resultados[]=[$s,$r];return $r;}
  public function finalizarCiclo(int $c,array $t):void{$this->totais=$t;}
 }
 final class UpdaterFake implements AtualizacaoAutomaticaSistemaUpdater{public array $ids=[],$falhas=[];public function atualizar(array $s):array{$id=(int)$s['sistema_id'];$this->ids[]=$id;if(in_array($id,$this->falhas,true))throw new RuntimeException();return ['status'=>'atualizado'];}}

@@ -35,6 +35,7 @@ $stmt = $pdo->prepare("SELECT s.*, v.versao AS baseline_versao FROM sistemas s I
 $stmt->execute([':cliente_id' => $cliente_id]);
 
 $sistemas = $stmt->fetchAll(PDO::FETCH_ASSOC);
+$falhas = 0;
 
 foreach ($sistemas as $s) {
 
@@ -42,7 +43,7 @@ foreach ($sistemas as $s) {
     $user = $s['usuario'];
     $pass = $s['senha'];
 
-    if (!$url || !$user || !$pass) continue;
+    if (!$url || !$user || !$pass) { $falhas++; continue; }
 
     $status = null;
     $exp_date = null;
@@ -89,17 +90,21 @@ foreach ($sistemas as $s) {
     // 🔥 UPDATE SEM TRAVAS
     $pdo->beginTransaction();
     try {
-        SistemaVencimentoPersistencia::aplicarEmTransacao($pdo,[
+        $aplicacao = SistemaVencimentoPersistencia::aplicarEmTransacao($pdo,[
             'sistema_id'=>(int)$s['id'],'cliente_id'=>(int)$s['cliente_id'],
             'versao'=>(int)$s['baseline_versao'],'vencimento'=>$s['vencimento']??null,
         ],['status'=>$status,'exp_date'=>$exp_date,'vencimento'=>$vencimento],'manual');
         $pdo->commit();
+        if (($aplicacao['status'] ?? 'falha') !== 'atualizado') $falhas++;
     } catch (Throwable $e) {
         if ($pdo->inTransaction()) $pdo->rollBack();
+        $falhas++;
     }
 }
 
 echo json_encode([
-    "success" => true,
-    "message" => "Sistemas atualizados e salvos corretamente"
+    "success" => $falhas === 0,
+    "message" => $falhas === 0
+        ? "Sistemas atualizados e salvos corretamente"
+        : "Falha ao atualizar um ou mais sistemas"
 ]);

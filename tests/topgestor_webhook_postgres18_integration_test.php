@@ -39,7 +39,7 @@ $dsn=sprintf('pgsql:host=%s;port=%d;dbname=%s',$host,(int)($parts['port']??5432)
 $pdo=new PDO($dsn,(string)($parts['user']??''),(string)($parts['pass']??''),[PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION,PDO::ATTR_DEFAULT_FETCH_MODE=>PDO::FETCH_ASSOC]);
 $pdo->exec('DROP SCHEMA public CASCADE; CREATE SCHEMA public');
 $pdo->exec(<<<'SQL'
-CREATE TABLE clientes(id INTEGER PRIMARY KEY,nome TEXT NOT NULL,vencimento DATE,ativo BOOLEAN NOT NULL DEFAULT TRUE);
+CREATE TABLE clientes(id INTEGER PRIMARY KEY,nome TEXT NOT NULL,ativo BOOLEAN NOT NULL DEFAULT TRUE);
 CREATE TABLE sistemas(id INTEGER PRIMARY KEY,cliente_id INTEGER NOT NULL REFERENCES clientes(id),usuario TEXT NOT NULL,senha TEXT NOT NULL,vencimento DATE,marcador TEXT);
 INSERT INTO clientes(id,nome) VALUES(470,'CLIENTE A'),(999,'CLIENTE B');
 INSERT INTO sistemas VALUES
@@ -143,7 +143,7 @@ topgestorPgResultOk($globalConflict['status']==='conflito'&&$globalConflict['wri
 topgestorPgOk($pdo->query('SELECT vencimento::text FROM sistemas WHERE id=1002')->fetchColumn()==='2027-04-01','conflito em uma correspondencia impede atualizacao parcial das demais');
 
 // Global write with exactly one system: baseline, confirmed application, client status and idempotency.
-$pdo->exec("INSERT INTO clientes(id,nome,vencimento,ativo) VALUES(1200,'GRACIANA','2026-12-03',FALSE); INSERT INTO sistemas(id,cliente_id,usuario,senha,vencimento,marcador) VALUES(1200,1200,'SINGLE_USER_FIXTURE','SINGLE_PASSWORD_FIXTURE','2026-12-03','gp-top')");
+$pdo->exec("INSERT INTO clientes(id,nome,ativo) VALUES(1200,'GRACIANA',FALSE); INSERT INTO sistemas(id,cliente_id,usuario,senha,vencimento,marcador) VALUES(1200,1200,'SINGLE_USER_FIXTURE','SINGLE_PASSWORD_FIXTURE','2026-12-03','gp-top')");
 $singleMain=['usuario'=>'SINGLE_USER_FIXTURE','password'=>'SINGLE_PASSWORD_FIXTURE','data_de_vencimento'=>'2027-01-03'];
 $singleRest=static fn(): array => ['data'=>['id'=>879]+$singleMain];
 $singleBaselineContext=['event_key'=>hash('sha256','single-baseline'),'customer_id'=>879,'ordering_trusted'=>false,'reconcile_current_rest'=>true,'rest_confirmation'=>$singleRest];
@@ -152,25 +152,25 @@ topgestorPgResultOk($singleBaseline['status']==='simulado'&&$singleBaseline['mat
 $singleApplyContext=['event_key'=>hash('sha256','single-apply'),'customer_id'=>879,'ordering_trusted'=>false,'reconcile_current_rest'=>true,'rest_confirmation'=>$singleRest];
 $pdo->exec('SET ROLE topgestor_test_restricted');$singleApplied=$globalProcessor->process($singleMain,$singleApplyContext,'write');$pdo->exec('RESET ROLE');
 topgestorPgResultOk($singleApplied['status']==='aplicado'&&$singleApplied['matched_count']===1&&$singleApplied['writes_executed']===1,'webhook global legitimo atualiza Graciana com GP unico',$singleApplied);
-$singleState=$pdo->query('SELECT s.vencimento::text,v.versao,c.vencimento::text cliente_vencimento,c.ativo::int ativo FROM sistemas s JOIN topmaster_sistema_vencimento_versoes v ON v.sistema_id=s.id JOIN clientes c ON c.id=s.cliente_id WHERE s.id=1200')->fetch();
-topgestorPgOk(is_array($singleState)&&$singleState['vencimento']==='2027-01-03'&&$singleState['cliente_vencimento']==='2027-01-03'&&(int)$singleState['versao']===2&&(int)$singleState['ativo']===1,'caso Graciana: GP unico atualiza sistema, clientes.vencimento e clientes.ativo na mesma transacao');
+$singleState=$pdo->query('SELECT s.vencimento::text,v.versao,c.ativo::int ativo FROM sistemas s JOIN topmaster_sistema_vencimento_versoes v ON v.sistema_id=s.id JOIN clientes c ON c.id=s.cliente_id WHERE s.id=1200')->fetch();
+topgestorPgOk(is_array($singleState)&&$singleState['vencimento']==='2027-01-03'&&(int)$singleState['versao']===2&&(int)$singleState['ativo']===1,'caso Graciana: GP unico atualiza sistema e clientes.ativo na mesma transacao sem clientes.vencimento');
 $singleHistory=$pdo->query("SELECT r.resultado,r.baseline_versao,r.versao_resultante,e.total_atualizados FROM topgestor_webhook_resultados r JOIN topgestor_webhook_eventos e ON e.id=r.evento_id WHERE e.delivery_hmac='".$singleApplyContext['event_key']."' AND r.sistema_id=1200")->fetch();
 topgestorPgOk(is_array($singleHistory)&&$singleHistory['resultado']==='atualizado'&&(int)$singleHistory['baseline_versao']===1&&(int)$singleHistory['versao_resultante']===2&&(int)$singleHistory['total_atualizados']===1,'historico do sistema unico registra baseline e versao resultante');
 $pdo->exec('SET ROLE topgestor_test_restricted');$singleDuplicate=$globalProcessor->process($singleMain,$singleApplyContext,'write');$pdo->exec('RESET ROLE');
 topgestorPgOk(($singleDuplicate['code']??null)==='EVENT_DUPLICATE'&&$singleDuplicate['writes_executed']===0&&(int)$pdo->query('SELECT versao FROM topmaster_sistema_vencimento_versoes WHERE sistema_id=1200')->fetchColumn()===2,'repeticao da entrega do sistema unico permanece idempotente');
 
-$pdo->exec("INSERT INTO clientes(id,nome,vencimento,ativo) VALUES(1210,'LIVE UNICO','2027-01-10',TRUE); INSERT INTO sistemas(id,cliente_id,usuario,senha,vencimento,marcador) VALUES(1210,1210,'LIVE_USER_FIXTURE','LIVE_PASSWORD_FIXTURE','2027-01-10','live')");
+$pdo->exec("INSERT INTO clientes(id,nome,ativo) VALUES(1210,'LIVE UNICO',TRUE); INSERT INTO sistemas(id,cliente_id,usuario,senha,vencimento,marcador) VALUES(1210,1210,'LIVE_USER_FIXTURE','LIVE_PASSWORD_FIXTURE','2027-01-10','live')");
 $liveMain=['usuario'=>'LIVE_USER_FIXTURE','password'=>'LIVE_PASSWORD_FIXTURE','data_de_vencimento'=>'2027-02-10'];
 $liveRest=static fn(): array => ['data'=>['id'=>882]+$liveMain];
 $liveBaselineContext=['event_key'=>hash('sha256','live-baseline'),'customer_id'=>882,'ordering_trusted'=>false,'reconcile_current_rest'=>true,'rest_confirmation'=>$liveRest];
 $pdo->exec('SET ROLE topgestor_test_restricted');$liveBaseline=$globalProcessor->process($liveMain,$liveBaselineContext,'write');$pdo->exec('RESET ROLE');
 $liveApplyContext=['event_key'=>hash('sha256','live-apply'),'customer_id'=>882,'ordering_trusted'=>false,'reconcile_current_rest'=>true,'rest_confirmation'=>$liveRest];
 $pdo->exec('SET ROLE topgestor_test_restricted');$liveApplied=$globalProcessor->process($liveMain,$liveApplyContext,'write');$pdo->exec('RESET ROLE');
-$liveState=$pdo->query('SELECT s.vencimento::text sistema_vencimento,c.vencimento::text cliente_vencimento FROM sistemas s JOIN clientes c ON c.id=s.cliente_id WHERE s.id=1210')->fetch();
-topgestorPgResultOk($liveBaseline['status']==='simulado'&&$liveApplied['status']==='aplicado'&&is_array($liveState)&&$liveState['sistema_vencimento']==='2027-02-10'&&$liveState['cliente_vencimento']==='2027-02-10','Live unico aplica o mesmo recálculo transacional do GP',$liveApplied);
+$liveState=$pdo->query('SELECT s.vencimento::text sistema_vencimento,c.ativo::int ativo FROM sistemas s JOIN clientes c ON c.id=s.cliente_id WHERE s.id=1210')->fetch();
+topgestorPgResultOk($liveBaseline['status']==='simulado'&&$liveApplied['status']==='aplicado'&&is_array($liveState)&&$liveState['sistema_vencimento']==='2027-02-10'&&(int)$liveState['ativo']===1,'Live unico aplica o mesmo recalculo transacional de atividade do GP',$liveApplied);
 
 // Provider-agnostic write: only the exact GP credential changes; INVICTUS and Live remain intact and define the current minimum.
-$pdo->exec("INSERT INTO clientes(id,nome,vencimento,ativo) VALUES(1250,'GP INVICTUS LIVE','2027-02-01',TRUE); INSERT INTO sistemas(id,cliente_id,usuario,senha,vencimento,marcador) VALUES(1250,1250,'MULTI_GP_USER','MULTI_GP_PASSWORD','2027-02-01','gp'),(1251,1250,'MULTI_INV_USER','MULTI_INV_PASSWORD','2027-12-01','invictus'),(1252,1250,'MULTI_LIVE_USER','MULTI_LIVE_PASSWORD','2027-05-01','live')");
+$pdo->exec("INSERT INTO clientes(id,nome,ativo) VALUES(1250,'GP INVICTUS LIVE',TRUE); INSERT INTO sistemas(id,cliente_id,usuario,senha,vencimento,marcador) VALUES(1250,1250,'MULTI_GP_USER','MULTI_GP_PASSWORD','2027-02-01','gp'),(1251,1250,'MULTI_INV_USER','MULTI_INV_PASSWORD','2027-12-01','invictus'),(1252,1250,'MULTI_LIVE_USER','MULTI_LIVE_PASSWORD','2027-05-01','live')");
 $multiMain=['usuario'=>'MULTI_GP_USER','password'=>'MULTI_GP_PASSWORD','data_de_vencimento'=>'2027-03-01'];
 $multiRest=static fn(): array => ['data'=>['id'=>881]+$multiMain];
 $multiBaselineContext=['event_key'=>hash('sha256','multi-baseline'),'customer_id'=>881,'ordering_trusted'=>false,'reconcile_current_rest'=>true,'rest_confirmation'=>$multiRest];
@@ -179,8 +179,8 @@ topgestorPgResultOk($multiBaseline['status']==='simulado'&&$multiBaseline['match
 $multiApplyContext=['event_key'=>hash('sha256','multi-apply'),'customer_id'=>881,'ordering_trusted'=>false,'reconcile_current_rest'=>true,'rest_confirmation'=>$multiRest];
 $pdo->exec('SET ROLE topgestor_test_restricted');$multiApplied=$globalProcessor->process($multiMain,$multiApplyContext,'write');$pdo->exec('RESET ROLE');
 topgestorPgResultOk($multiApplied['status']==='aplicado'&&$multiApplied['writes_executed']===1,'renovacao do GP multissistema aplica somente a correspondencia exata',$multiApplied);
-$multiState=$pdo->query("SELECT c.vencimento::text cliente_vencimento,array_agg(s.marcador||':'||s.vencimento::text ORDER BY s.id) datas FROM clientes c JOIN sistemas s ON s.cliente_id=c.id WHERE c.id=1250 GROUP BY c.id")->fetch();
-topgestorPgOk(is_array($multiState)&&$multiState['cliente_vencimento']==='2027-03-01'&&$multiState['datas']==='{gp:2027-03-01,invictus:2027-12-01,live:2027-05-01}','tres sistemas preservam INVICTUS e Live e clientes.vencimento acompanha a menor data');
+$multiState=$pdo->query("SELECT c.ativo::int ativo,array_agg(s.marcador||':'||s.vencimento::text ORDER BY s.id) datas FROM clientes c JOIN sistemas s ON s.cliente_id=c.id WHERE c.id=1250 GROUP BY c.id")->fetch();
+topgestorPgOk(is_array($multiState)&&(int)$multiState['ativo']===1&&$multiState['datas']==='{gp:2027-03-01,invictus:2027-12-01,live:2027-05-01}','tres sistemas preservam INVICTUS e Live e recalculam somente clientes.ativo');
 
 // Real concurrency: a manual transaction owns the first row while a separate PHP/PDO process runs global reconciliation.
 $pdo->exec("INSERT INTO clientes(id,nome,ativo) VALUES(1300,'CONCURRENT A',TRUE),(1301,'CONCURRENT B',TRUE); INSERT INTO sistemas(id,cliente_id,usuario,senha,vencimento,marcador) VALUES(1300,1300,'CONCURRENT_USER_FIXTURE','CONCURRENT_PASSWORD_FIXTURE','2099-03-01','manual-wins'),(1301,1301,'CONCURRENT_USER_FIXTURE','CONCURRENT_PASSWORD_FIXTURE','2099-03-01','must-not-partially-update')");

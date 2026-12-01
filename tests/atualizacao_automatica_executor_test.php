@@ -4,13 +4,13 @@ require_once dirname(__DIR__).'/atualizacao_automatica_executor.php';
 
 function ok(bool $c,string $m):void{if(!$c)throw new RuntimeException('FALHA: '.$m);fwrite(STDOUT,'OK: '.$m.PHP_EOL);}
 final class StoreFake implements AtualizacaoAutomaticaExecutorStore{
- public array $reserva=['estado'=>'reservado','ciclo_id'=>10,'versao_ciclo'=>1,'grupo'=>'A','tipo'=>'grade'];public array $sistemas=[],$pendencias=[],$resultados=[],$resolvidas=[];public ?array $totais=null;public array $ativa=[];private int $checks=0;
+ public array $reserva=['estado'=>'reservado','ciclo_id'=>10,'versao_ciclo'=>1,'grupo'=>'A','tipo'=>'grade'];public array $sistemas=[],$pendencias=[],$resultados=[],$resolvidas=[],$falharPersistencia=[];public ?array $totais=null;public array $ativa=[];private int $checks=0;
  public function reservarCiclo():array{return $this->reserva;}
  public function listarSistemasElegiveis(bool $r):array{return $this->sistemas;}
  public function registrarPendencias(int $c,string $g,array $ids,string $m):void{foreach($ids as $id)$this->pendencias[$id]=$m;}
  public function automacaoAtiva(int $v):bool{return $this->ativa[$this->checks++]??true;}
  public function resolverPendencia(int $id):void{$this->resolvidas[]=$id;unset($this->pendencias[$id]);}
- public function registrarResultado(int $c,array $s,array $r):array{$this->resultados[]=[$s,$r];return $r;}
+ public function registrarResultado(int $c,array $s,array $r):array{if(in_array((int)$s['sistema_id'],$this->falharPersistencia,true))throw new RuntimeException();$this->resultados[]=[$s,$r];return $r;}
  public function finalizarCiclo(int $c,array $t):void{$this->totais=$t;}
 }
 final class UpdaterFake implements AtualizacaoAutomaticaSistemaUpdater{public array $ids=[],$falhas=[];public function atualizar(array $s):array{$id=(int)$s['sistema_id'];$this->ids[]=$id;if(in_array($id,$this->falhas,true))throw new RuntimeException();return ['status'=>'atualizado'];}}
@@ -35,4 +35,7 @@ $s=new StoreFake();$s->sistemas=[sis(1,1,'Ana'),sis(2,2,'Ana')];$s->ativa=[true,
 
 $s=new StoreFake();$s->sistemas=[sis(1,1,'Ana'),sis(2,2,'Ana')];$u=new UpdaterFake();$u->falhas=[1];$r=(new AtualizacaoAutomaticaExecutor($s,$u))->executarUmCiclo();ok($u->ids===[1,2]&&$r['falhas']===1,'falha individual nao interrompe ciclo');ok(count($s->resultados)===2,'registra resultados individuais');
 
+$s=new StoreFake();$s->sistemas=[sis(1,1,'Ana'),sis(2,2,'Ana')];$s->falharPersistencia=[1];$u=new UpdaterFake();$r=(new AtualizacaoAutomaticaExecutor($s,$u))->executarUmCiclo();ok($u->ids===[1,2]&&$r['falhas']===1,'falha de persistencia individual nao interrompe sistemas seguintes');ok(count($s->resultados)===1&&$s->resultados[0][0]['sistema_id']===2,'resultado seguinte continua sendo registrado apos falha de persistencia');
+
 $fonte=file_get_contents(dirname(__DIR__).'/atualizacao_automatica_executor.php');ok(!str_contains($fonte,"'GP' => 5")&&!str_contains($fonte,'limitesPorProvedor'),'remove limites separados por provedor');
+$manualFonte=file_get_contents(dirname(__DIR__).'/atualizar_sistemas_cliente.php');ok(str_contains($manualFonte,'"success" => $falhas === 0')&&str_contains($manualFonte,'$falhas++'),'atualizacao manual nao informa sucesso quando a persistencia falha');

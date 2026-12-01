@@ -471,7 +471,7 @@ final class TopGestorPdoWebhookProcessor implements TopGestorWebhookPersistenceP
     }
     private function recalculateCustomerIds(array $ids): void
     {
-        $q=$this->pdo->prepare('UPDATE clientes c SET vencimento=(SELECT MIN(s.vencimento) FROM sistemas s WHERE s.cliente_id=c.id), ativo=EXISTS(SELECT 1 FROM sistemas s WHERE s.cliente_id=c.id) AND NOT EXISTS(SELECT 1 FROM sistemas s WHERE s.cliente_id=c.id AND (s.vencimento IS NULL OR s.vencimento<CURRENT_DATE)) WHERE c.id=:id');
+        $q=$this->pdo->prepare('UPDATE clientes c SET ativo=EXISTS(SELECT 1 FROM sistemas s WHERE s.cliente_id=c.id) AND NOT EXISTS(SELECT 1 FROM sistemas s WHERE s.cliente_id=c.id AND (s.vencimento IS NULL OR s.vencimento<CURRENT_DATE)) WHERE c.id=:id');
         foreach($ids as $id){$q->execute(['id'=>$id]);}
     }
     private function applyPilot(array $s,array $credentials,string $target): array

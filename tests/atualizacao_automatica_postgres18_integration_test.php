@@ -29,7 +29,7 @@ $pdo = new PDO($dsn, $usuario, $senha, $opcoesPdo);
 $pdo->exec('DROP SCHEMA public CASCADE; CREATE SCHEMA public');
 $pdo->exec(<<<'SQL'
 CREATE TABLE admins (id SERIAL PRIMARY KEY);
-CREATE TABLE clientes (id SERIAL PRIMARY KEY, nome VARCHAR(200) NOT NULL, vencimento DATE, ativo BOOLEAN NOT NULL DEFAULT TRUE, revendedor_id INTEGER, marcador VARCHAR(40));
+CREATE TABLE clientes (id SERIAL PRIMARY KEY, nome VARCHAR(200) NOT NULL, ativo BOOLEAN NOT NULL DEFAULT TRUE, revendedor_id INTEGER, marcador VARCHAR(40));
 CREATE TABLE modelos_sistemas (id SERIAL PRIMARY KEY, nome VARCHAR(150), url_padrao TEXT);
 CREATE TABLE sistemas (
  id SERIAL PRIMARY KEY, cliente_id INTEGER NOT NULL REFERENCES clientes(id),
@@ -82,11 +82,12 @@ pg18Ok(!str_contains((string)file_get_contents(dirname(__DIR__).'/atualizar_sist
 pg18Ok(!str_contains((string)file_get_contents(dirname(__DIR__).'/atualizar_status_sistemas.php'),'atualizacao_automatica_provedores_excluidos'),'atualizacao manual individual nao aplica exclusao diaria do GP');
 pg18Ok(!str_contains((string)file_get_contents(dirname(__DIR__).'/top_gestor_webhook_probe/src/TopGestorPostgresProcessor.php'),'atualizacao_automatica_provedores_excluidos'),'webhook Top Gestor nao aplica exclusao diaria do GP');
 $gpSistema=(int)$pdo->query("SELECT id FROM sistemas WHERE cliente_id={$gpCliente}")->fetchColumn();
+$pdo->prepare('UPDATE clientes SET ativo=FALSE WHERE id=:id')->execute(['id'=>$gpCliente]);
 $gpBaseline=SistemaVencimentoPersistencia::capturar($pdo,$gpSistema);
 $pdo->beginTransaction();
 $gpManual=SistemaVencimentoPersistencia::aplicarEmTransacao($pdo,$gpBaseline,['status'=>'Active','exp_date'=>1800000000,'vencimento'=>'2027-04-01'],'manual');
 $pdo->commit();
-pg18Ok($gpManual['status']==='atualizado'&&$pdo->query("SELECT vencimento::text FROM clientes WHERE id={$gpCliente}")->fetchColumn()==='2027-04-01','GP permanece atualizavel manualmente e recalcula clientes.vencimento');
+pg18Ok($gpManual['status']==='atualizado'&&$pdo->query("SELECT vencimento::text FROM sistemas WHERE id={$gpSistema}")->fetchColumn()==='2027-04-01'&&$pdo->query("SELECT ativo FROM clientes WHERE id={$gpCliente}")->fetchColumn(),'GP permanece atualizavel manualmente e recalcula clientes.ativo sem depender de clientes.vencimento');
 $staleManual=SistemaVencimentoPersistencia::capturar($pdo,$gpSistema);
 $pdo->beginTransaction();
 $pdo->exec("SET LOCAL topmaster.vencimento_origem = 'topgestor'");
@@ -101,7 +102,33 @@ $freshManual=SistemaVencimentoPersistencia::capturar($pdo,$gpSistema);
 $pdo->beginTransaction();
 $freshResult=SistemaVencimentoPersistencia::aplicarEmTransacao($pdo,$freshManual,['status'=>'Active','exp_date'=>1800000002,'vencimento'=>'2027-06-01'],'manual');
 $pdo->commit();
-pg18Ok($freshResult['status']==='atualizado'&&$pdo->query("SELECT vencimento::text FROM clientes WHERE id={$gpCliente}")->fetchColumn()==='2027-06-01','nova consulta manual confiavel pode confirmar correcao legitima posterior');
+pg18Ok($freshResult['status']==='atualizado'&&$pdo->query("SELECT vencimento::text FROM sistemas WHERE id={$gpSistema}")->fetchColumn()==='2027-06-01','nova consulta manual confiavel pode confirmar correcao legitima posterior');
+
+$falhaPersistenciaCliente=(int)$pdo->query("INSERT INTO clientes(nome,marcador) VALUES ('Falha Persistencia','teste-falha') RETURNING id")->fetchColumn();
+$falhaStmt=$pdo->prepare("INSERT INTO sistemas(cliente_id,modelo_id,usuario,senha,url,vencimento,marcador) VALUES (:cliente,1,'usuario-falso','senha-falsa','https://falha-persistencia.test',CURRENT_DATE,'force-persistence-failure') RETURNING id");
+$falhaStmt->execute(['cliente'=>$falhaPersistenciaCliente]);$falhaPersistenciaSistema=(int)$falhaStmt->fetchColumn();
+$pdo->exec(<<<'SQL'
+CREATE FUNCTION rejeitar_atualizacao_teste() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF OLD.marcador='force-persistence-failure' THEN RAISE EXCEPTION 'TEST_ONLY_PERSISTENCE_FAILURE'; END IF;
+    RETURN NEW;
+END
+$$;
+CREATE TRIGGER rejeitar_atualizacao_teste BEFORE UPDATE OF vencimento ON sistemas
+FOR EACH ROW EXECUTE FUNCTION rejeitar_atualizacao_teste();
+SQL);
+$falhaBaseline=SistemaVencimentoPersistencia::capturar($pdo,$falhaPersistenciaSistema);
+$falhaCiclo=(int)$pdo->query("INSERT INTO atualizacao_automatica_ciclos(versao_ciclo,agendado_para,tipo,grupo) VALUES (700,clock_timestamp(),'grade','A') RETURNING id")->fetchColumn();
+$falhaResultado=(new AtualizacaoAutomaticaPdoStore($pdo))->registrarResultado($falhaCiclo,[
+    'sistema_id'=>$falhaPersistenciaSistema,'cliente_id'=>$falhaPersistenciaCliente,'provedor'=>'TESTE',
+    'baseline_versao'=>$falhaBaseline['versao'],'vencimento_anterior'=>$falhaBaseline['vencimento'],
+],['status'=>'atualizado','status_sistema'=>'Active','exp_date'=>1800000003,'vencimento_novo'=>'2027-07-01']);
+pg18Ok($falhaResultado['status']==='falha'&&$falhaResultado['codigo_falha']==='PERSISTENCE_EXCEPTION','falha transacional de um sistema retorna falha isolada');
+pg18Ok($pdo->query("SELECT vencimento=CURRENT_DATE FROM sistemas WHERE id={$falhaPersistenciaSistema}")->fetchColumn(),'falha transacional desfaz vencimento do sistema');
+pg18Ok($pdo->query("SELECT status='falha' AND codigo_falha='PERSISTENCE_EXCEPTION' FROM atualizacao_automatica_resultados WHERE ciclo_id={$falhaCiclo} AND sistema_id={$falhaPersistenciaSistema}")->fetchColumn(),'falha transacional preserva historico individual');
+$pdo->prepare('DELETE FROM atualizacao_automatica_resultados WHERE ciclo_id=:id')->execute(['id'=>$falhaCiclo]);
+$pdo->prepare('DELETE FROM atualizacao_automatica_ciclos WHERE id=:id')->execute(['id'=>$falhaCiclo]);
+$pdo->exec('DROP TRIGGER rejeitar_atualizacao_teste ON sistemas; DROP FUNCTION rejeitar_atualizacao_teste()');
 
 for($i=1;$i<=26;$i++) inserirCliente($pdo, 'Ana '.$i, $i===1?2:1);
 inserirCliente($pdo,'Bruno'); inserirCliente($pdo,'Ícaro'); inserirCliente($pdo,'Joao');
@@ -119,8 +146,8 @@ pg18Ok((int)$pdo->query("SELECT COUNT(*) FROM atualizacao_automatica_pendencias 
 pg18Ok((int)$pdo->query('SELECT COUNT(DISTINCT cliente_id) FROM atualizacao_automatica_resultados')->fetchColumn()===25, 'historico registra clientes processados');
 pg18Ok((int)$pdo->query('SELECT COUNT(*) FROM atualizacao_automatica_resultados')->fetchColumn()===26, 'historico registra cada sistema');
 pg18Ok((int)$pdo->query("SELECT COUNT(*) FROM clientes WHERE marcador='preservar'")->fetchColumn()===39 && (int)$pdo->query("SELECT COUNT(*) FROM sistemas WHERE marcador='preservar'")->fetchColumn()===40, 'dados e vinculos existentes sao preservados');
-pg18Ok((int)$pdo->query("SELECT COUNT(*) FROM clientes c WHERE c.id<>$gpCliente AND c.vencimento=DATE '2027-01-01' AND c.ativo=TRUE")->fetchColumn()===25,'rotina diaria grava sistema, clientes.vencimento e clientes.ativo consistentemente');
-pg18Ok($pdo->query("SELECT vencimento::text FROM clientes WHERE id={$gpCliente}")->fetchColumn()==='2027-06-01','GP excluido preserva a atualizacao manual durante a rotina diaria');
+pg18Ok((int)$pdo->query("SELECT COUNT(DISTINCT c.id) FROM clientes c JOIN sistemas s ON s.cliente_id=c.id WHERE c.id<>$gpCliente AND s.vencimento=DATE '2027-01-01' AND c.ativo=TRUE")->fetchColumn()===25,'rotina diaria grava sistemas.vencimento e clientes.ativo consistentemente');
+pg18Ok($pdo->query("SELECT vencimento::text FROM sistemas WHERE id={$gpSistema}")->fetchColumn()==='2027-06-01','GP excluido preserva a atualizacao manual durante a rotina diaria');
 $sistemaSemUrl=(int)$pdo->query('SELECT id FROM sistemas ORDER BY id LIMIT 1')->fetchColumn();
 $pdo->prepare('UPDATE sistemas SET url=NULL WHERE id=:id')->execute(['id'=>$sistemaSemUrl]);
 $antesSemUrl=$pdo->query("SELECT status,exp_date,vencimento FROM sistemas WHERE id={$sistemaSemUrl}")->fetch(PDO::FETCH_ASSOC);

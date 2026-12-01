@@ -82,7 +82,8 @@ final class AtualizacaoAutomaticaExecutor {
                 if (!$this->store->automacaoAtiva($versao)) { $clienteFalhou = true; break; }
                 try { $resultado = $this->updater->atualizar($sistema); }
                 catch (Throwable) { $resultado = ['status'=>'falha','codigo_falha'=>'UPDATER_EXCEPTION','detalhe_falha'=>'Falha isolada ao consultar o provedor','elegivel_novamente_em'=>'+1 hour']; }
-                $resultado=$this->store->registrarResultado($cicloId, $sistema, $resultado);
+                try { $resultado=$this->store->registrarResultado($cicloId, $sistema, $resultado); }
+                catch (Throwable) { $resultado=['status'=>'falha','codigo_falha'=>'RESULT_RECORDING_EXCEPTION','detalhe_falha'=>'Falha ao persistir resultado da atualizacao']; }
                 if (($resultado['status'] ?? 'falha') === 'falha') { $falhas++; $clienteFalhou = true; } else { $atualizados++; }
             }
             $processados++;
@@ -159,11 +160,20 @@ final class AtualizacaoAutomaticaPdoStore implements AtualizacaoAutomaticaExecut
                 ],['status'=>$r['status_sistema']??null,'exp_date'=>$r['exp_date']??null,'vencimento'=>$r['vencimento_novo']??null],'automatic');
                 if($aplicacao['status']==='conflito') $r=['status'=>'falha','codigo_falha'=>'CONCURRENT_UPDATE','detalhe_falha'=>'Sistema alterado durante a consulta ao provedor','elegivel_novamente_em'=>'+1 hour'];
             }
-            $proxima=(new DateTimeImmutable('now'))->modify((string)($r['elegivel_novamente_em']??'+24 hours'));
-            $stmt=$this->pdo->prepare('INSERT INTO atualizacao_automatica_resultados (ciclo_id,cliente_id,sistema_id,provedor,status,vencimento_anterior,vencimento_novo,codigo_falha,detalhe_falha,elegivel_novamente_em) VALUES (:ciclo,:cliente,:sistema,:provedor,:status,:anterior,:novo,:codigo,:detalhe,:proxima)');
-            $stmt->execute(['ciclo'=>$cicloId,'cliente'=>(int)$s['cliente_id'],'sistema'=>(int)$s['sistema_id'],'provedor'=>(string)$s['provedor'],'status'=>(string)($r['status']??'falha'),'anterior'=>$s['vencimento_anterior']??null,'novo'=>$r['vencimento_novo']??null,'codigo'=>$r['codigo_falha']??null,'detalhe'=>$r['detalhe_falha']??null,'proxima'=>$proxima->format(DateTimeInterface::ATOM)]);
+            $this->inserirResultado($cicloId,$s,$r);
             $this->pdo->commit(); return $r;
-        } catch(Throwable $e) { if($this->pdo->inTransaction())$this->pdo->rollBack(); throw $e; }
+        } catch(Throwable) {
+            if($this->pdo->inTransaction())$this->pdo->rollBack();
+            $falha=['status'=>'falha','codigo_falha'=>'PERSISTENCE_EXCEPTION','detalhe_falha'=>'Falha transacional ao aplicar atualizacao','elegivel_novamente_em'=>'+1 hour'];
+            $this->pdo->beginTransaction();
+            try { $this->inserirResultado($cicloId,$s,$falha); $this->pdo->commit(); return $falha; }
+            catch(Throwable $e) { if($this->pdo->inTransaction())$this->pdo->rollBack(); throw $e; }
+        }
+    }
+    private function inserirResultado(int $cicloId,array $s,array $r):void {
+        $proxima=(new DateTimeImmutable('now'))->modify((string)($r['elegivel_novamente_em']??'+24 hours'));
+        $stmt=$this->pdo->prepare('INSERT INTO atualizacao_automatica_resultados (ciclo_id,cliente_id,sistema_id,provedor,status,vencimento_anterior,vencimento_novo,codigo_falha,detalhe_falha,elegivel_novamente_em) VALUES (:ciclo,:cliente,:sistema,:provedor,:status,:anterior,:novo,:codigo,:detalhe,:proxima)');
+        $stmt->execute(['ciclo'=>$cicloId,'cliente'=>(int)$s['cliente_id'],'sistema'=>(int)$s['sistema_id'],'provedor'=>(string)$s['provedor'],'status'=>(string)($r['status']??'falha'),'anterior'=>$s['vencimento_anterior']??null,'novo'=>$r['vencimento_novo']??null,'codigo'=>$r['codigo_falha']??null,'detalhe'=>$r['detalhe_falha']??null,'proxima'=>$proxima->format(DateTimeInterface::ATOM)]);
     }
     public function finalizarCiclo(int $cicloId, array $t): void {
         $stmt=$this->pdo->prepare("UPDATE atualizacao_automatica_ciclos SET finalizado_em=clock_timestamp(),status='concluido',total_elegiveis=:elegiveis,total_processados=:processados,total_atualizados=:atualizados,total_falhas=:falhas WHERE id=:id"); $stmt->execute($t+['id'=>$cicloId]);

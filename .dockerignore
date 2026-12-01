@@ -18,6 +18,7 @@ tests/*
 migrations/*
 !migrations/012_criar_provedor_blocos.sql
 !migrations/013_criar_atualizacao_automatica_config.sql
+!migrations/014_criar_administrative_refresh_tokens.sql
 !migrations/015_criar_atualizacao_automatica_execucoes.sql
 !migrations/016_criar_topmaster_sistema_vencimento_versoes.sql
 !migrations/017_criar_topgestor_webhook_eventos.sql

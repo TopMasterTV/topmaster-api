@@ -57,11 +57,27 @@ $pdo->exec(<<<'SQL'
         url TEXT, m3u_url TEXT, status TEXT, exp_date BIGINT, vencimento DATE
     );
     SQL);
-foreach (range(12, 20) as $number) {
-    $matches = glob(sprintf('%s/migrations/%03d_*.sql', dirname(__DIR__), $number));
-    if (!is_array($matches) || count($matches) !== 1) throw new RuntimeException('Migration ausente ou ambigua: '.$number);
-    $sql = file_get_contents($matches[0]);
-    if (!is_string($sql)) throw new RuntimeException('Migration ilegivel: '.$number);
+$migrationNames = [
+    12=>'012_criar_provedor_blocos.sql',
+    13=>'013_criar_atualizacao_automatica_config.sql',
+    14=>'014_criar_administrative_refresh_tokens.sql',
+    15=>'015_criar_atualizacao_automatica_execucoes.sql',
+    16=>'016_criar_topmaster_sistema_vencimento_versoes.sql',
+    17=>'017_criar_topgestor_webhook_eventos.sql',
+    18=>'018_desvincular_historico_topgestor.sql',
+    19=>'019_configurar_exclusoes_atualizacao_automatica.sql',
+    20=>'020_criar_topgestor_sincronizacoes_adicionais.sql',
+];
+foreach ($migrationNames as $number=>$name) {
+    $directory = dirname(__DIR__).'/migrations';
+    $path = $directory.'/'.$name;
+    $matches = glob(sprintf('%s/%03d_*.sql', $directory, $number));
+    sort($matches);
+    if ($matches !== [$path]) {
+        throw new RuntimeException('Migration ausente, inesperada ou ambigua: '.$number);
+    }
+    $sql = file_get_contents($path);
+    if (!is_string($sql)) throw new RuntimeException('Migration ilegivel: '.$name);
     $pdo->exec($sql);
 }
 $pdo->exec(<<<'SQL'

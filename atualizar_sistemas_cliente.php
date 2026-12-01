@@ -1,5 +1,6 @@
 <?php
 header("Content-Type: application/json");
+require_once __DIR__ . '/sistema_vencimento_persistencia.php';
 
 $cliente_id = $_POST['cliente_id'] ?? '';
 
@@ -30,7 +31,7 @@ try {
 }
 
 // 🔥 BUSCA SISTEMAS
-$stmt = $pdo->prepare("SELECT * FROM sistemas WHERE cliente_id = :cliente_id");
+$stmt = $pdo->prepare("SELECT s.*, v.versao AS baseline_versao FROM sistemas s INNER JOIN topmaster_sistema_vencimento_versoes v ON v.sistema_id=s.id WHERE s.cliente_id = :cliente_id");
 $stmt->execute([':cliente_id' => $cliente_id]);
 
 $sistemas = $stmt->fetchAll(PDO::FETCH_ASSOC);
@@ -86,21 +87,16 @@ foreach ($sistemas as $s) {
     }
 
     // 🔥 UPDATE SEM TRAVAS
-    $update = $pdo->prepare("
-        UPDATE sistemas
-        SET
-            status = :status,
-            exp_date = :exp_date,
-            vencimento = :vencimento
-        WHERE id = :id
-    ");
-
-    $update->execute([
-        ':status' => $status,
-        ':exp_date' => $exp_date,
-        ':vencimento' => $vencimento,
-        ':id' => $s['id']
-    ]);
+    $pdo->beginTransaction();
+    try {
+        SistemaVencimentoPersistencia::aplicarEmTransacao($pdo,[
+            'sistema_id'=>(int)$s['id'],'cliente_id'=>(int)$s['cliente_id'],
+            'versao'=>(int)$s['baseline_versao'],'vencimento'=>$s['vencimento']??null,
+        ],['status'=>$status,'exp_date'=>$exp_date,'vencimento'=>$vencimento],'manual');
+        $pdo->commit();
+    } catch (Throwable $e) {
+        if ($pdo->inTransaction()) $pdo->rollBack();
+    }
 }
 
 echo json_encode([

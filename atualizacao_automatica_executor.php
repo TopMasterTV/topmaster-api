@@ -1,13 +1,15 @@
 <?php
 declare(strict_types=1);
 
+require_once __DIR__.'/sistema_vencimento_persistencia.php';
+
 interface AtualizacaoAutomaticaExecutorStore {
     public function reservarCiclo(): array;
     public function listarSistemasElegiveis(bool $recuperacao): array;
     public function registrarPendencias(int $cicloId, string $grupo, array $clienteIds, string $motivo): void;
     public function automacaoAtiva(int $versaoCiclo): bool;
     public function resolverPendencia(int $clienteId): void;
-    public function registrarResultado(int $cicloId, array $sistema, array $resultado): void;
+    public function registrarResultado(int $cicloId, array $sistema, array $resultado): array;
     public function finalizarCiclo(int $cicloId, array $totais): void;
 }
 
@@ -80,8 +82,8 @@ final class AtualizacaoAutomaticaExecutor {
                 if (!$this->store->automacaoAtiva($versao)) { $clienteFalhou = true; break; }
                 try { $resultado = $this->updater->atualizar($sistema); }
                 catch (Throwable) { $resultado = ['status'=>'falha','codigo_falha'=>'UPDATER_EXCEPTION','detalhe_falha'=>'Falha isolada ao consultar o provedor','elegivel_novamente_em'=>'+1 hour']; }
+                $resultado=$this->store->registrarResultado($cicloId, $sistema, $resultado);
                 if (($resultado['status'] ?? 'falha') === 'falha') { $falhas++; $clienteFalhou = true; } else { $atualizados++; }
-                $this->store->registrarResultado($cicloId, $sistema, $resultado);
             }
             $processados++;
             if ($clienteFalhou) $this->store->registrarPendencias($cicloId, $grupo, [$clienteId], 'falha');
@@ -134,7 +136,7 @@ final class AtualizacaoAutomaticaPdoStore implements AtualizacaoAutomaticaExecut
     public function listarSistemasElegiveis(bool $recuperacao): array {
         $pendencia = $recuperacao ? 'LEFT JOIN atualizacao_automatica_pendencias p ON p.cliente_id=c.id' : '';
         $campoPendencia = $recuperacao ? '(p.cliente_id IS NOT NULL)' : 'FALSE';
-        $sql = "SELECT s.id sistema_id,s.cliente_id,c.nome cliente_nome,{$campoPendencia} pendente,s.usuario,s.senha,s.m3u_url,s.vencimento vencimento_anterior,s.url,COALESCE(b.nome,m.nome,'SEM_PROVEDOR') provedor FROM sistemas s INNER JOIN clientes c ON c.id=s.cliente_id {$pendencia} LEFT JOIN modelos_sistemas m ON m.id=s.modelo_id LEFT JOIN provedor_blocos b ON b.id=m.bloco_id LEFT JOIN LATERAL (SELECT r.elegivel_novamente_em FROM atualizacao_automatica_resultados r WHERE r.sistema_id=s.id ORDER BY r.verificado_em DESC LIMIT 1) ultimo ON TRUE WHERE (ultimo.elegivel_novamente_em IS NULL OR ultimo.elegivel_novamente_em<=clock_timestamp()) ORDER BY c.nome,c.id,s.id";
+        $sql = "SELECT s.id sistema_id,s.cliente_id,c.nome cliente_nome,{$campoPendencia} pendente,s.usuario,s.senha,s.m3u_url,s.vencimento::text vencimento_anterior,s.url,m.bloco_id,COALESCE(b.nome,m.nome,'SEM_PROVEDOR') provedor,v.versao baseline_versao FROM sistemas s INNER JOIN clientes c ON c.id=s.cliente_id {$pendencia} INNER JOIN topmaster_sistema_vencimento_versoes v ON v.sistema_id=s.id LEFT JOIN modelos_sistemas m ON m.id=s.modelo_id LEFT JOIN provedor_blocos b ON b.id=m.bloco_id LEFT JOIN atualizacao_automatica_provedores_excluidos excluido ON excluido.bloco_id=m.bloco_id LEFT JOIN LATERAL (SELECT r.elegivel_novamente_em FROM atualizacao_automatica_resultados r WHERE r.sistema_id=s.id ORDER BY r.verificado_em DESC LIMIT 1) ultimo ON TRUE WHERE excluido.bloco_id IS NULL AND (ultimo.elegivel_novamente_em IS NULL OR ultimo.elegivel_novamente_em<=clock_timestamp()) ORDER BY c.nome,c.id,s.id";
         return $this->pdo->query($sql)->fetchAll(PDO::FETCH_ASSOC);
     }
 
@@ -147,10 +149,21 @@ final class AtualizacaoAutomaticaPdoStore implements AtualizacaoAutomaticaExecut
         $stmt=$this->pdo->prepare('SELECT 1 FROM atualizacao_automatica_config WHERE id=1 AND ativada=TRUE AND versao_ciclo=:versao'); $stmt->execute(['versao'=>$versaoCiclo]); return $stmt->fetchColumn()!==false;
     }
     public function resolverPendencia(int $clienteId): void { $stmt=$this->pdo->prepare('DELETE FROM atualizacao_automatica_pendencias WHERE cliente_id=:id'); $stmt->execute(['id'=>$clienteId]); }
-    public function registrarResultado(int $cicloId, array $s, array $r): void {
-        $proxima=(new DateTimeImmutable('now'))->modify((string)($r['elegivel_novamente_em']??'+24 hours'));
-        $stmt=$this->pdo->prepare('INSERT INTO atualizacao_automatica_resultados (ciclo_id,cliente_id,sistema_id,provedor,status,vencimento_anterior,vencimento_novo,codigo_falha,detalhe_falha,elegivel_novamente_em) VALUES (:ciclo,:cliente,:sistema,:provedor,:status,:anterior,:novo,:codigo,:detalhe,:proxima)');
-        $stmt->execute(['ciclo'=>$cicloId,'cliente'=>(int)$s['cliente_id'],'sistema'=>(int)$s['sistema_id'],'provedor'=>(string)$s['provedor'],'status'=>(string)($r['status']??'falha'),'anterior'=>$s['vencimento_anterior']??null,'novo'=>$r['vencimento_novo']??null,'codigo'=>$r['codigo_falha']??null,'detalhe'=>$r['detalhe_falha']??null,'proxima'=>$proxima->format(DateTimeInterface::ATOM)]);
+    public function registrarResultado(int $cicloId, array $s, array $r): array {
+        $this->pdo->beginTransaction();
+        try {
+            if (($r['status']??'falha') !== 'falha') {
+                $aplicacao=SistemaVencimentoPersistencia::aplicarEmTransacao($this->pdo,[
+                    'sistema_id'=>(int)$s['sistema_id'],'cliente_id'=>(int)$s['cliente_id'],
+                    'versao'=>(int)$s['baseline_versao'],'vencimento'=>$s['vencimento_anterior']??null,
+                ],['status'=>$r['status_sistema']??null,'exp_date'=>$r['exp_date']??null,'vencimento'=>$r['vencimento_novo']??null],'automatic');
+                if($aplicacao['status']==='conflito') $r=['status'=>'falha','codigo_falha'=>'CONCURRENT_UPDATE','detalhe_falha'=>'Sistema alterado durante a consulta ao provedor','elegivel_novamente_em'=>'+1 hour'];
+            }
+            $proxima=(new DateTimeImmutable('now'))->modify((string)($r['elegivel_novamente_em']??'+24 hours'));
+            $stmt=$this->pdo->prepare('INSERT INTO atualizacao_automatica_resultados (ciclo_id,cliente_id,sistema_id,provedor,status,vencimento_anterior,vencimento_novo,codigo_falha,detalhe_falha,elegivel_novamente_em) VALUES (:ciclo,:cliente,:sistema,:provedor,:status,:anterior,:novo,:codigo,:detalhe,:proxima)');
+            $stmt->execute(['ciclo'=>$cicloId,'cliente'=>(int)$s['cliente_id'],'sistema'=>(int)$s['sistema_id'],'provedor'=>(string)$s['provedor'],'status'=>(string)($r['status']??'falha'),'anterior'=>$s['vencimento_anterior']??null,'novo'=>$r['vencimento_novo']??null,'codigo'=>$r['codigo_falha']??null,'detalhe'=>$r['detalhe_falha']??null,'proxima'=>$proxima->format(DateTimeInterface::ATOM)]);
+            $this->pdo->commit(); return $r;
+        } catch(Throwable $e) { if($this->pdo->inTransaction())$this->pdo->rollBack(); throw $e; }
     }
     public function finalizarCiclo(int $cicloId, array $t): void {
         $stmt=$this->pdo->prepare("UPDATE atualizacao_automatica_ciclos SET finalizado_em=clock_timestamp(),status='concluido',total_elegiveis=:elegiveis,total_processados=:processados,total_atualizados=:atualizados,total_falhas=:falhas WHERE id=:id"); $stmt->execute($t+['id'=>$cicloId]);
@@ -170,8 +183,7 @@ final class AtualizacaoAutomaticaXtreamUpdater implements AtualizacaoAutomaticaS
         $hoje=(new DateTimeImmutable('today',new DateTimeZone('America/Sao_Paulo')))->format('Y-m-d');
         $valores=['status'=>$v>=$hoje?'Active':'Expired','exp'=>(int)$exp,'v'=>$v,'id'=>(int)$s['sistema_id']];
         if ($this->persistencia!==null) { ($this->persistencia)($valores); }
-        else { $stmt=$this->pdo->prepare('UPDATE sistemas SET status=:status,exp_date=:exp,vencimento=:v WHERE id=:id'); $stmt->execute($valores); }
-        return ['status'=>$v===($s['vencimento_anterior']??null)?'sem_alteracao':'atualizado','vencimento_novo'=>$v,'elegivel_novamente_em'=>'+24 hours'];
+        return ['status'=>$v===($s['vencimento_anterior']??null)?'sem_alteracao':'atualizado','status_sistema'=>$valores['status'],'exp_date'=>$valores['exp'],'vencimento_novo'=>$v,'elegivel_novamente_em'=>'+24 hours'];
     }
 
     private function prepararConsulta(array $s): ?array {

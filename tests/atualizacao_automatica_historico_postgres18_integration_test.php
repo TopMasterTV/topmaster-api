@@ -17,11 +17,15 @@ if (!is_string($url) || $url === '') {
     throw new RuntimeException('DATABASE_URL isolada obrigatoria');
 }
 $partes = parse_url($url);
-$host = $partes['host'] ?? '';
+$host = (string) ($partes['host'] ?? '');
 $banco = ltrim((string) ($partes['path'] ?? ''), '/');
-if (!in_array($host, ['127.0.0.1', 'localhost', 'postgres'], true)
-    || $banco !== 'topmaster_auto_update_test') {
-    throw new RuntimeException('Teste recusou banco que nao e local e isolado');
+$localIsolado = in_array($host, ['127.0.0.1', 'localhost', 'postgres'], true)
+    && $banco === 'topmaster_auto_update_test';
+$renderIsolado = getenv('TOPGESTOR_TEST_ISOLATED') === '1'
+    && $host !== ''
+    && $banco === 'topmaster_vencimento_versoes_test';
+if (!$localIsolado && !$renderIsolado) {
+    throw new RuntimeException('Teste recusou banco que nao e descartavel e isolado');
 }
 $porta = (int) ($partes['port'] ?? 5432);
 $usuario = (string) ($partes['user'] ?? '');
@@ -36,7 +40,7 @@ $pdo = new PDO(
 $pdo->exec('DROP SCHEMA public CASCADE; CREATE SCHEMA public');
 $pdo->exec(<<<'SQL'
 CREATE TABLE admins (id SERIAL PRIMARY KEY);
-CREATE TABLE clientes (id SERIAL PRIMARY KEY, nome VARCHAR(200) NOT NULL);
+CREATE TABLE clientes (id SERIAL PRIMARY KEY, nome VARCHAR(200) NOT NULL, ativo BOOLEAN NOT NULL DEFAULT TRUE);
 CREATE TABLE modelos_sistemas (id SERIAL PRIMARY KEY, nome VARCHAR(150), url_padrao TEXT);
 CREATE TABLE sistemas (
     id SERIAL PRIMARY KEY,
@@ -251,3 +255,5 @@ historicoPg18Ok(
         && preg_match('/\b(?:INSERT|UPDATE|DELETE|DROP|TRUNCATE|ALTER|CREATE)\b/i', $fonte) !== 1,
     'repositorio contem exclusivamente operacoes SELECT'
 );
+
+fwrite(STDOUT, "ATUALIZACAO_AUTOMATICA_HISTORICO_POSTGRES18_TEST_PASS\n");

@@ -38,6 +38,8 @@ if($host===''||$database!=='topmaster_vencimento_versoes_test')throw new Runtime
 $dsn=sprintf('pgsql:host=%s;port=%d;dbname=%s',$host,(int)($parts['port']??5432),$database);
 $pdo=new PDO($dsn,(string)($parts['user']??''),(string)($parts['pass']??''),[PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION,PDO::ATTR_DEFAULT_FETCH_MODE=>PDO::FETCH_ASSOC]);
 $pdo->exec('DROP SCHEMA public CASCADE; CREATE SCHEMA public');
+$staleRole=$pdo->query("SELECT 1 FROM pg_roles WHERE rolname='topgestor_test_restricted'")->fetchColumn();
+if($staleRole!==false){$pdo->exec('DROP OWNED BY topgestor_test_restricted');$pdo->exec('DROP ROLE topgestor_test_restricted');}
 $pdo->exec(<<<'SQL'
 CREATE TABLE clientes(id INTEGER PRIMARY KEY,nome TEXT NOT NULL,ativo BOOLEAN NOT NULL DEFAULT TRUE);
 CREATE TABLE sistemas(id INTEGER PRIMARY KEY,cliente_id INTEGER NOT NULL REFERENCES clientes(id),usuario TEXT NOT NULL,senha TEXT NOT NULL,vencimento DATE,marcador TEXT);
@@ -51,11 +53,10 @@ foreach(['016_criar_topmaster_sistema_vencimento_versoes.sql','017_criar_topgest
 topgestorPgOk((int)$pdo->query("SELECT current_setting('server_version_num')")->fetchColumn()>=180000,'processador testado em PostgreSQL 18');
 topgestorPgOk((int)$pdo->query("SELECT COUNT(*) FROM information_schema.role_table_grants WHERE grantee='PUBLIC' AND table_name IN ('topmaster_sistema_vencimento_versoes','topgestor_webhook_eventos','topgestor_webhook_resultados')")->fetchColumn()===0,'tabelas de controle nao concedem acesso a PUBLIC');
 $pdo->exec(<<<'SQL'
-DROP ROLE IF EXISTS topgestor_test_restricted;
 CREATE ROLE topgestor_test_restricted NOLOGIN;
 GRANT topgestor_test_restricted TO SESSION_USER WITH INHERIT FALSE, SET TRUE;
 GRANT USAGE ON SCHEMA public TO topgestor_test_restricted;
-GRANT SELECT (id,ativo,vencimento), UPDATE (ativo,vencimento) ON public.clientes TO topgestor_test_restricted;
+GRANT SELECT (id,ativo), UPDATE (ativo) ON public.clientes TO topgestor_test_restricted;
 GRANT SELECT (id,cliente_id,usuario,senha,vencimento), UPDATE (vencimento) ON public.sistemas TO topgestor_test_restricted;
 GRANT SELECT ON public.topmaster_sistema_vencimento_versoes TO topgestor_test_restricted;
 GRANT SELECT,INSERT,UPDATE ON public.topgestor_webhook_eventos,public.topgestor_webhook_resultados TO topgestor_test_restricted;
@@ -107,30 +108,27 @@ INSERT INTO sistemas(id,cliente_id,usuario,senha,vencimento,marcador) VALUES
 (1003,1001,'PENDING_USER_FIXTURE','PENDING_PASSWORD_FIXTURE',NULL,'pendente');
 SQL);
 $globalProcessor=new TopGestorPdoWebhookProcessor($pdo,$key,[],true);
-$globalMain=['usuario'=>'GLOBAL_USER_FIXTURE','password'=>'GLOBAL_PASSWORD_FIXTURE','data_de_vencimento'=>'2027-04-01'];
+$globalMain=['usuario'=>'GLOBAL_USER_FIXTURE','password'=>'GLOBAL_PASSWORD_FIXTURE','data_de_vencimento'=>'2027-03-01'];
 $unknownEventContext=['event_key'=>hash('sha256','global-unknown-event'),'event_type'=>'renewal.started','customer_id'=>777,'ordering_trusted'=>false,'reconcile_current_rest'=>true];
 $unknownEvent=$globalProcessor->process($globalMain,$unknownEventContext,'write');
 topgestorPgOk($unknownEvent['status']==='falha'&&($unknownEvent['code']??null)==='PERSISTENCE_INPUT_INVALID','processador rejeita evento renewal nao autorizado antes da transacao');
-$globalRest=static fn(): array => ['data'=>['id'=>777]+$globalMain];
+$globalRestCustomer=$globalMain;$globalRestCustomer['data_de_vencimento']='2027-04-01';
+$globalRest=static fn(): array => ['data'=>['id'=>777]+$globalRestCustomer];
 $globalRestFailureContext=['event_key'=>hash('sha256','global-rest-failure'),'customer_id'=>777,'ordering_trusted'=>false,'reconcile_current_rest'=>true,'rest_confirmation'=>static fn(): array => throw new RuntimeException('TEST_ONLY_REST_FAILURE')];
 $pdo->exec('SET ROLE topgestor_test_restricted');$globalRestFailure=$globalProcessor->process($globalMain,$globalRestFailureContext,'write');$pdo->exec('RESET ROLE');
 topgestorPgResultOk($globalRestFailure['status']==='falha'&&$globalRestFailure['writes_executed']===0&&($globalRestFailure['stage']??null)==='confirm_current_rest','falha REST durante reconciliacao nao inicia persistencia parcial',$globalRestFailure);
-$globalContextA=['event_key'=>hash('sha256','global-baseline'),'event_type'=>'renewal.panel_succeeded','customer_id'=>777,'ordering_trusted'=>false,'reconcile_current_rest'=>true,'rest_confirmation'=>$globalRest];
+$globalContextA=['event_key'=>hash('sha256','global-first-write'),'event_type'=>'renewal.panel_succeeded','customer_id'=>777,'ordering_trusted'=>false,'reconcile_current_rest'=>true,'rest_confirmation'=>$globalRest];
 $pdo->exec('SET ROLE topgestor_test_restricted');
-$globalBaseline=$globalProcessor->process($globalMain,$globalContextA,'write');
+$globalFirstWrite=$globalProcessor->process($globalMain,$globalContextA,'write');
 $pdo->exec('RESET ROLE');
-topgestorPgResultOk($globalBaseline['status']==='simulado'&&$globalBaseline['matched_count']===2&&$globalBaseline['writes_executed']===0,'primeira reconciliacao divergente estabelece baseline sem sobrescrever',$globalBaseline);
+topgestorPgResultOk($globalFirstWrite['status']==='aplicado'&&$globalFirstWrite['matched_count']===2&&$globalFirstWrite['writes_executed']===2,'primeiro webhook confirmado aplica atomicamente todas as credenciais exatas',$globalFirstWrite);
+topgestorPgOk($pdo->query("SELECT COUNT(*) FROM sistemas WHERE id IN (1000,1002) AND vencimento=DATE '2027-04-01'")->fetchColumn()==2,'confirmacao REST atual prevalece sobre vencimento divergente do payload');
 topgestorPgOk($pdo->query("SELECT evento FROM topgestor_webhook_eventos WHERE delivery_hmac='".$globalContextA['event_key']."'")->fetchColumn()==='renewal.panel_succeeded','historico preserva tipo explicito do evento de renovacao');
-$globalContextB=['event_key'=>hash('sha256','global-confirmation'),'customer_id'=>777,'ordering_trusted'=>false,'reconcile_current_rest'=>true,'rest_confirmation'=>$globalRest];
-$pdo->exec('SET ROLE topgestor_test_restricted');
-$globalApplied=$globalProcessor->process($globalMain,$globalContextB,'write');
-$pdo->exec('RESET ROLE');
-topgestorPgResultOk($globalApplied['status']==='aplicado'&&$globalApplied['matched_count']===2&&$globalApplied['writes_executed']===2,'confirmacao posterior atualiza credenciais exatas em clientes diferentes',$globalApplied);
 $globalRows=$pdo->query('SELECT id,vencimento::text,marcador FROM sistemas WHERE id BETWEEN 1000 AND 1003 ORDER BY id')->fetchAll();
 topgestorPgOk($globalRows[0]['vencimento']==='2027-04-01'&&$globalRows[1]['vencimento']==='2027-05-01'&&$globalRows[2]['vencimento']==='2027-04-01'&&$globalRows[3]['vencimento']===null,'automacao global preserva senha diferente e sistema pendente');
 $clientStates=$pdo->query('SELECT id,ativo::int ativo FROM clientes WHERE id IN (1000,1001) ORDER BY id')->fetchAll();
 topgestorPgOk((int)$clientStates[0]['ativo']===1&&(int)$clientStates[1]['ativo']===0,'status do cliente considera todos os sistemas e trata vencimento nulo como pendencia');
-$globalDuplicate=$globalProcessor->process($globalMain,$globalContextB,'write');
+$globalDuplicate=$globalProcessor->process($globalMain,$globalContextA,'write');
 topgestorPgOk(($globalDuplicate['code']??null)==='EVENT_DUPLICATE'&&$globalDuplicate['writes_executed']===0,'automacao global mantem idempotencia persistente');
 $pdo->exec("UPDATE sistemas SET vencimento='2027-06-01' WHERE id=1000");
 $globalMain['data_de_vencimento']='2027-05-01';
@@ -142,18 +140,15 @@ $pdo->exec('RESET ROLE');
 topgestorPgResultOk($globalConflict['status']==='conflito'&&$globalConflict['writes_executed']===0,'alteracao manual posterior bloqueia atomicamente nova reconciliacao',$globalConflict);
 topgestorPgOk($pdo->query('SELECT vencimento::text FROM sistemas WHERE id=1002')->fetchColumn()==='2027-04-01','conflito em uma correspondencia impede atualizacao parcial das demais');
 
-// Global write with exactly one system: baseline, confirmed application, client status and idempotency.
+// Global write with exactly one system: first-event application, client status and idempotency.
 $pdo->exec("INSERT INTO clientes(id,nome,ativo) VALUES(1200,'GRACIANA',FALSE); INSERT INTO sistemas(id,cliente_id,usuario,senha,vencimento,marcador) VALUES(1200,1200,'SINGLE_USER_FIXTURE','SINGLE_PASSWORD_FIXTURE','2026-12-03','gp-top')");
 $singleMain=['usuario'=>'SINGLE_USER_FIXTURE','password'=>'SINGLE_PASSWORD_FIXTURE','data_de_vencimento'=>'2027-01-03'];
 $singleRest=static fn(): array => ['data'=>['id'=>879]+$singleMain];
-$singleBaselineContext=['event_key'=>hash('sha256','single-baseline'),'customer_id'=>879,'ordering_trusted'=>false,'reconcile_current_rest'=>true,'rest_confirmation'=>$singleRest];
-$pdo->exec('SET ROLE topgestor_test_restricted');$singleBaseline=$globalProcessor->process($singleMain,$singleBaselineContext,'write');$pdo->exec('RESET ROLE');
-topgestorPgResultOk($singleBaseline['status']==='simulado'&&$singleBaseline['matched_count']===1&&$singleBaseline['writes_executed']===0,'sistema unico estabelece baseline conservador sem escrita',$singleBaseline);
-$singleApplyContext=['event_key'=>hash('sha256','single-apply'),'customer_id'=>879,'ordering_trusted'=>false,'reconcile_current_rest'=>true,'rest_confirmation'=>$singleRest];
+$singleApplyContext=['event_key'=>hash('sha256','single-first-apply'),'customer_id'=>879,'ordering_trusted'=>false,'reconcile_current_rest'=>true,'rest_confirmation'=>$singleRest];
 $pdo->exec('SET ROLE topgestor_test_restricted');$singleApplied=$globalProcessor->process($singleMain,$singleApplyContext,'write');$pdo->exec('RESET ROLE');
 topgestorPgResultOk($singleApplied['status']==='aplicado'&&$singleApplied['matched_count']===1&&$singleApplied['writes_executed']===1,'webhook global legitimo atualiza Graciana com GP unico',$singleApplied);
 $singleState=$pdo->query('SELECT s.vencimento::text,v.versao,c.ativo::int ativo FROM sistemas s JOIN topmaster_sistema_vencimento_versoes v ON v.sistema_id=s.id JOIN clientes c ON c.id=s.cliente_id WHERE s.id=1200')->fetch();
-topgestorPgOk(is_array($singleState)&&$singleState['vencimento']==='2027-01-03'&&(int)$singleState['versao']===2&&(int)$singleState['ativo']===1,'caso Graciana: GP unico atualiza sistema e clientes.ativo na mesma transacao sem clientes.vencimento');
+topgestorPgOk(is_array($singleState)&&$singleState['vencimento']==='2027-01-03'&&(int)$singleState['versao']===2&&(int)$singleState['ativo']===1,'caso Graciana: GP unico atualiza sistema e clientes.ativo na mesma transacao com o schema real');
 $singleHistory=$pdo->query("SELECT r.resultado,r.baseline_versao,r.versao_resultante,e.total_atualizados FROM topgestor_webhook_resultados r JOIN topgestor_webhook_eventos e ON e.id=r.evento_id WHERE e.delivery_hmac='".$singleApplyContext['event_key']."' AND r.sistema_id=1200")->fetch();
 topgestorPgOk(is_array($singleHistory)&&$singleHistory['resultado']==='atualizado'&&(int)$singleHistory['baseline_versao']===1&&(int)$singleHistory['versao_resultante']===2&&(int)$singleHistory['total_atualizados']===1,'historico do sistema unico registra baseline e versao resultante');
 $pdo->exec('SET ROLE topgestor_test_restricted');$singleDuplicate=$globalProcessor->process($singleMain,$singleApplyContext,'write');$pdo->exec('RESET ROLE');
@@ -162,23 +157,18 @@ topgestorPgOk(($singleDuplicate['code']??null)==='EVENT_DUPLICATE'&&$singleDupli
 $pdo->exec("INSERT INTO clientes(id,nome,ativo) VALUES(1210,'LIVE UNICO',TRUE); INSERT INTO sistemas(id,cliente_id,usuario,senha,vencimento,marcador) VALUES(1210,1210,'LIVE_USER_FIXTURE','LIVE_PASSWORD_FIXTURE','2027-01-10','live')");
 $liveMain=['usuario'=>'LIVE_USER_FIXTURE','password'=>'LIVE_PASSWORD_FIXTURE','data_de_vencimento'=>'2027-02-10'];
 $liveRest=static fn(): array => ['data'=>['id'=>882]+$liveMain];
-$liveBaselineContext=['event_key'=>hash('sha256','live-baseline'),'customer_id'=>882,'ordering_trusted'=>false,'reconcile_current_rest'=>true,'rest_confirmation'=>$liveRest];
-$pdo->exec('SET ROLE topgestor_test_restricted');$liveBaseline=$globalProcessor->process($liveMain,$liveBaselineContext,'write');$pdo->exec('RESET ROLE');
-$liveApplyContext=['event_key'=>hash('sha256','live-apply'),'customer_id'=>882,'ordering_trusted'=>false,'reconcile_current_rest'=>true,'rest_confirmation'=>$liveRest];
+$liveApplyContext=['event_key'=>hash('sha256','live-first-apply'),'customer_id'=>882,'ordering_trusted'=>false,'reconcile_current_rest'=>true,'rest_confirmation'=>$liveRest];
 $pdo->exec('SET ROLE topgestor_test_restricted');$liveApplied=$globalProcessor->process($liveMain,$liveApplyContext,'write');$pdo->exec('RESET ROLE');
 $liveState=$pdo->query('SELECT s.vencimento::text sistema_vencimento,c.ativo::int ativo FROM sistemas s JOIN clientes c ON c.id=s.cliente_id WHERE s.id=1210')->fetch();
-topgestorPgResultOk($liveBaseline['status']==='simulado'&&$liveApplied['status']==='aplicado'&&is_array($liveState)&&$liveState['sistema_vencimento']==='2027-02-10'&&(int)$liveState['ativo']===1,'Live unico aplica o mesmo recalculo transacional de atividade do GP',$liveApplied);
+topgestorPgResultOk($liveApplied['status']==='aplicado'&&$liveApplied['writes_executed']===1&&is_array($liveState)&&$liveState['sistema_vencimento']==='2027-02-10'&&(int)$liveState['ativo']===1,'Live unico aplica no primeiro evento o mesmo recalculo transacional de atividade do GP',$liveApplied);
 
 // Provider-agnostic write: only the exact GP credential changes; INVICTUS and Live remain intact and define the current minimum.
 $pdo->exec("INSERT INTO clientes(id,nome,ativo) VALUES(1250,'GP INVICTUS LIVE',TRUE); INSERT INTO sistemas(id,cliente_id,usuario,senha,vencimento,marcador) VALUES(1250,1250,'MULTI_GP_USER','MULTI_GP_PASSWORD','2027-02-01','gp'),(1251,1250,'MULTI_INV_USER','MULTI_INV_PASSWORD','2027-12-01','invictus'),(1252,1250,'MULTI_LIVE_USER','MULTI_LIVE_PASSWORD','2027-05-01','live')");
 $multiMain=['usuario'=>'MULTI_GP_USER','password'=>'MULTI_GP_PASSWORD','data_de_vencimento'=>'2027-03-01'];
 $multiRest=static fn(): array => ['data'=>['id'=>881]+$multiMain];
-$multiBaselineContext=['event_key'=>hash('sha256','multi-baseline'),'customer_id'=>881,'ordering_trusted'=>false,'reconcile_current_rest'=>true,'rest_confirmation'=>$multiRest];
-$pdo->exec('SET ROLE topgestor_test_restricted');$multiBaseline=$globalProcessor->process($multiMain,$multiBaselineContext,'write');$pdo->exec('RESET ROLE');
-topgestorPgResultOk($multiBaseline['status']==='simulado'&&$multiBaseline['matched_count']===1,'GP de cliente multissistema estabelece baseline sem incluir credenciais diferentes',$multiBaseline);
-$multiApplyContext=['event_key'=>hash('sha256','multi-apply'),'customer_id'=>881,'ordering_trusted'=>false,'reconcile_current_rest'=>true,'rest_confirmation'=>$multiRest];
+$multiApplyContext=['event_key'=>hash('sha256','multi-first-apply'),'customer_id'=>881,'ordering_trusted'=>false,'reconcile_current_rest'=>true,'rest_confirmation'=>$multiRest];
 $pdo->exec('SET ROLE topgestor_test_restricted');$multiApplied=$globalProcessor->process($multiMain,$multiApplyContext,'write');$pdo->exec('RESET ROLE');
-topgestorPgResultOk($multiApplied['status']==='aplicado'&&$multiApplied['writes_executed']===1,'renovacao do GP multissistema aplica somente a correspondencia exata',$multiApplied);
+topgestorPgResultOk($multiApplied['status']==='aplicado'&&$multiApplied['matched_count']===1&&$multiApplied['writes_executed']===1,'primeira renovacao do GP multissistema aplica somente a correspondencia exata',$multiApplied);
 $multiState=$pdo->query("SELECT c.ativo::int ativo,array_agg(s.marcador||':'||s.vencimento::text ORDER BY s.id) datas FROM clientes c JOIN sistemas s ON s.cliente_id=c.id WHERE c.id=1250 GROUP BY c.id")->fetch();
 topgestorPgOk(is_array($multiState)&&(int)$multiState['ativo']===1&&$multiState['datas']==='{gp:2027-03-01,invictus:2027-12-01,live:2027-05-01}','tres sistemas preservam INVICTUS e Live e recalculam somente clientes.ativo');
 
@@ -188,7 +178,7 @@ $concurrentMain=['usuario'=>'CONCURRENT_USER_FIXTURE','password'=>'CONCURRENT_PA
 $concurrentRest=static fn(): array => ['data'=>['id'=>880]+$concurrentMain];
 $concurrentBaselineContext=['event_key'=>hash('sha256','concurrent-baseline'),'customer_id'=>880,'ordering_trusted'=>false,'reconcile_current_rest'=>true,'rest_confirmation'=>$concurrentRest];
 $pdo->exec('SET ROLE topgestor_test_restricted');$concurrentBaseline=$globalProcessor->process($concurrentMain,$concurrentBaselineContext,'write');$pdo->exec('RESET ROLE');
-topgestorPgOk($concurrentBaseline['status']==='simulado'&&$concurrentBaseline['matched_count']===2,'concorrencia possui baseline comum confirmado');
+topgestorPgOk($concurrentBaseline['status']==='aplicado'&&$concurrentBaseline['matched_count']===2&&$concurrentBaseline['writes_executed']===2,'concorrencia parte de primeiro evento aplicado com baseline versionado');
 $manualPdo=new PDO($dsn,(string)($parts['user']??''),(string)($parts['pass']??''),[PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION,PDO::ATTR_DEFAULT_FETCH_MODE=>PDO::FETCH_ASSOC]);
 $manualPdo->beginTransaction();
 $manualPdo->exec("SET LOCAL topmaster.vencimento_origem = 'manual'");
@@ -225,7 +215,7 @@ topgestorPgOk($workerExit===0&&$workerError===''&&is_string($workerOutput),'proc
 $concurrentResult=json_decode((string)$workerOutput,true);
 topgestorPgResultOk(is_array($concurrentResult)&&$concurrentResult['status']==='falha'&&($concurrentResult['code']??null)==='PERSISTENCE_TRANSACTION_FAILED'&&($concurrentResult['stage']??null)==='apply_global_system'&&$concurrentResult['writes_executed']===0&&array_key_exists('sqlstate',$concurrentResult)&&$concurrentResult['sqlstate']===null,'conflito tardio retorna falha transacional exata sem escrita',is_array($concurrentResult)?$concurrentResult:[]);
 $concurrentRows=$pdo->query('SELECT s.id,s.vencimento::text,v.versao,v.origem FROM sistemas s JOIN topmaster_sistema_vencimento_versoes v ON v.sistema_id=s.id WHERE s.id IN (1300,1301) ORDER BY s.id')->fetchAll();
-topgestorPgOk(count($concurrentRows)===2&&$concurrentRows[0]['vencimento']==='2099-04-01'&&(int)$concurrentRows[0]['versao']===2&&$concurrentRows[0]['origem']==='manual'&&$concurrentRows[1]['vencimento']==='2099-03-01'&&(int)$concurrentRows[1]['versao']===1,'concorrencia confirma alteracao manual e impede atualizacao parcial de qualquer sistema');
+topgestorPgOk(count($concurrentRows)===2&&$concurrentRows[0]['vencimento']==='2099-04-01'&&(int)$concurrentRows[0]['versao']===3&&$concurrentRows[0]['origem']==='manual'&&$concurrentRows[1]['vencimento']==='2099-05-01'&&(int)$concurrentRows[1]['versao']===2,'concorrencia confirma alteracao manual mais recente e impede atualizacao parcial de qualquer sistema');
 $concurrentDelivery=hash('sha256','concurrent-apply');
 $concurrentEventCount=$pdo->prepare('SELECT COUNT(*) FROM topgestor_webhook_eventos WHERE delivery_hmac=:delivery');$concurrentEventCount->execute(['delivery'=>$concurrentDelivery]);
 topgestorPgOk((int)$concurrentEventCount->fetchColumn()===0,'rollback remove evento da tentativa concorrente');
@@ -235,11 +225,8 @@ topgestorPgOk((int)$concurrentHistoryCount->fetchColumn()===0,'rollback remove h
 $pdo->exec("INSERT INTO clientes(id,nome) VALUES(1100,'ROLLBACK'); INSERT INTO sistemas(id,cliente_id,usuario,senha,vencimento,marcador) VALUES(1100,1100,'ROLLBACK_USER_FIXTURE','ROLLBACK_PASSWORD_FIXTURE','2027-01-01','rollback')");
 $rollbackMain=['usuario'=>'ROLLBACK_USER_FIXTURE','password'=>'ROLLBACK_PASSWORD_FIXTURE','data_de_vencimento'=>'2027-04-01'];
 $rollbackRest=static fn(): array => ['data'=>['id'=>778]+$rollbackMain];
-$rollbackBaselineContext=['event_key'=>hash('sha256','rollback-baseline'),'customer_id'=>778,'ordering_trusted'=>false,'reconcile_current_rest'=>true,'rest_confirmation'=>$rollbackRest];
-$pdo->exec('SET ROLE topgestor_test_restricted');$rollbackBaseline=$globalProcessor->process($rollbackMain,$rollbackBaselineContext,'write');$pdo->exec('RESET ROLE');
-topgestorPgOk($rollbackBaseline['status']==='simulado','cenario de rollback possui baseline confirmado');
 $pdo->exec("CREATE FUNCTION fail_global_client_status() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN IF NEW.id=1100 THEN RAISE EXCEPTION ''TEST_ONLY_ROLLBACK''; END IF; RETURN NEW; END'; CREATE TRIGGER fail_global_client_status BEFORE UPDATE OF ativo ON clientes FOR EACH ROW EXECUTE FUNCTION fail_global_client_status()");
-$rollbackApplyContext=['event_key'=>hash('sha256','rollback-apply'),'customer_id'=>778,'ordering_trusted'=>false,'reconcile_current_rest'=>true,'rest_confirmation'=>$rollbackRest];
+$rollbackApplyContext=['event_key'=>hash('sha256','rollback-first-apply'),'customer_id'=>778,'ordering_trusted'=>false,'reconcile_current_rest'=>true,'rest_confirmation'=>$rollbackRest];
 $pdo->exec('SET ROLE topgestor_test_restricted');$rollbackFailure=$globalProcessor->process($rollbackMain,$rollbackApplyContext,'write');$pdo->exec('RESET ROLE');
 topgestorPgResultOk($rollbackFailure['status']==='falha'&&$rollbackFailure['writes_executed']===0,'falha PostgreSQL posterior reverte toda a transacao',$rollbackFailure);
 topgestorPgOk($pdo->query("SELECT vencimento::text FROM sistemas WHERE id=1100")->fetchColumn()==='2027-01-01','rollback preserva vencimento original');
@@ -250,14 +237,7 @@ $serialized=json_encode([$simulation,$duplicate,$recovered,$abaRecovery,$pdo->qu
 foreach(['USUARIO_EXATO_FIXTURE','SENHA_EXATA_FIXTURE','OUTRA_SENHA_FIXTURE'] as $secret)topgestorPgOk(is_string($serialized)&&!str_contains($serialized,$secret),'resultados e historico nao expõem credenciais');
 topgestorPgOk((int)$pdo->query("SELECT COUNT(*) FROM information_schema.columns WHERE table_name IN ('topgestor_webhook_eventos','topgestor_webhook_resultados') AND column_name IN ('usuario','senha','token','assinatura')")->fetchColumn()===0,'schema persistente nao possui colunas de credenciais ou assinatura');
 
-$pdo->exec(<<<'SQL'
-REVOKE USAGE,SELECT ON SEQUENCE public.topgestor_webhook_eventos_id_seq,public.topgestor_webhook_resultados_id_seq FROM topgestor_test_restricted;
-REVOKE SELECT,INSERT,UPDATE ON public.topgestor_webhook_eventos,public.topgestor_webhook_resultados FROM topgestor_test_restricted;
-REVOKE SELECT ON public.topmaster_sistema_vencimento_versoes FROM topgestor_test_restricted;
-REVOKE SELECT (id,cliente_id,usuario,senha,vencimento), UPDATE (vencimento) ON public.sistemas FROM topgestor_test_restricted;
-REVOKE SELECT (id,ativo,vencimento), UPDATE (ativo,vencimento) ON public.clientes FROM topgestor_test_restricted;
-REVOKE USAGE ON SCHEMA public FROM topgestor_test_restricted;
-DROP ROLE topgestor_test_restricted;
-SQL);
+$pdo->exec('DROP OWNED BY topgestor_test_restricted');
+$pdo->exec('DROP ROLE topgestor_test_restricted');
 
 fwrite(STDOUT,"TOPGESTOR_WEBHOOK_POSTGRES18_TEST_PASS\n");

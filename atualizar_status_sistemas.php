@@ -173,8 +173,10 @@ try {
     ");
 
     echo json_encode([
-        "success" => true,
-        "message" => "Sistemas atualizados e clientes sincronizados",
+        "success" => $falhas === 0,
+        "message" => $falhas === 0
+            ? "Sistemas atualizados e clientes sincronizados"
+            : "Falha ao atualizar um ou mais sistemas",
         "cliente_id" => $cliente_id !== '' ? intval($cliente_id) : null,
         "total_sistemas" => $total,
         "atualizados" => $atualizados,

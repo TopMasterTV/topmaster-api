@@ -87,7 +87,7 @@ $gpBaseline=SistemaVencimentoPersistencia::capturar($pdo,$gpSistema);
 $pdo->beginTransaction();
 $gpManual=SistemaVencimentoPersistencia::aplicarEmTransacao($pdo,$gpBaseline,['status'=>'Active','exp_date'=>1800000000,'vencimento'=>'2027-04-01'],'manual');
 $pdo->commit();
-pg18Ok($gpManual['status']==='atualizado'&&$pdo->query("SELECT vencimento::text FROM sistemas WHERE id={$gpSistema}")->fetchColumn()==='2027-04-01'&&$pdo->query("SELECT ativo FROM clientes WHERE id={$gpCliente}")->fetchColumn(),'GP permanece atualizavel manualmente e recalcula clientes.ativo sem depender de clientes.vencimento');
+pg18Ok($gpManual['status']==='atualizado'&&$pdo->query("SELECT vencimento::text FROM sistemas WHERE id={$gpSistema}")->fetchColumn()==='2027-04-01'&&$pdo->query("SELECT ativo FROM clientes WHERE id={$gpCliente}")->fetchColumn(),'GP permanece atualizavel manualmente e recalcula clientes.ativo com o schema real');
 $staleManual=SistemaVencimentoPersistencia::capturar($pdo,$gpSistema);
 $pdo->beginTransaction();
 $pdo->exec("SET LOCAL topmaster.vencimento_origem = 'topgestor'");

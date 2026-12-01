@@ -21,15 +21,39 @@ php -l excluir_cliente.php
 php -l excluir_cliente_service.php
 php -l sistema_vencimento_persistencia.php
 php -l atualizacao_automatica_executor.php
+php -l atualizar_sistemas_cliente.php
+php -l atualizar_status_sistemas.php
+php -l tests/atualizacao_automatica_contract_test.php
+php -l tests/atualizacao_automatica_executor_contract_test.php
+php -l tests/atualizacao_automatica_executor_test.php
+php -l tests/atualizacao_automatica_historico_contract_test.php
+php -l tests/atualizacao_automatica_historico_repository_test.php
+php -l tests/atualizacao_automatica_repository_test.php
+php -l tests/atualizacao_automatica_xtream_updater_test.php
+php -l tests/atualizar_status_sistemas_security_test.php
 php -l tests/atualizacao_automatica_postgres18_integration_test.php
+php -l tests/atualizacao_automatica_historico_postgres18_integration_test.php
 php -l tests/topmaster_sistema_vencimento_versoes_postgres18_integration_test.php
 php -l tests/topgestor_webhook_postgres18_integration_test.php
 php -l tests/excluir_cliente_topgestor_postgres18_integration_test.php
 
-php top_gestor_webhook_probe/tests/run.php
-php tests/atualizacao_automatica_postgres18_integration_test.php
-php tests/topmaster_sistema_vencimento_versoes_postgres18_integration_test.php
-php tests/topgestor_webhook_postgres18_integration_test.php
-php tests/excluir_cliente_topgestor_postgres18_integration_test.php
+for rodada in 1 2; do
+  echo "POSTGRES18_ISOLATED_SUITE_RUN_${rodada}_START"
+  php top_gestor_webhook_probe/tests/run.php
+  php tests/atualizacao_automatica_contract_test.php
+  php tests/atualizacao_automatica_executor_contract_test.php
+  php tests/atualizacao_automatica_executor_test.php
+  php tests/atualizacao_automatica_historico_contract_test.php
+  php tests/atualizacao_automatica_historico_repository_test.php
+  php tests/atualizacao_automatica_repository_test.php
+  php tests/atualizacao_automatica_xtream_updater_test.php
+  php tests/atualizar_status_sistemas_security_test.php
+  php tests/atualizacao_automatica_postgres18_integration_test.php
+  php tests/atualizacao_automatica_historico_postgres18_integration_test.php
+  php tests/topmaster_sistema_vencimento_versoes_postgres18_integration_test.php
+  php tests/topgestor_webhook_postgres18_integration_test.php
+  php tests/excluir_cliente_topgestor_postgres18_integration_test.php
+  echo "POSTGRES18_ISOLATED_SUITE_RUN_${rodada}_PASS"
+done
 
 exec php -S "0.0.0.0:${PORT:-10000}" -t tests/topgestor_render/public

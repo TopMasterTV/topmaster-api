@@ -440,7 +440,6 @@ final class TopGestorPdoWebhookProcessor implements TopGestorWebhookPersistenceP
             $prior=$this->trustedBaseline((int)$system['sistema_id'],$binding,$eventId);
             if($prior===null){
                 $results[]=['resultado'=>$system['vencimento']===$target?'sem_alteracao':'simulado','versao_resultante'=>null,'expected_version'=>(int)$system['baseline_versao']];
-                if($system['vencimento']!==$target)$blocked=true;
                 continue;
             }
             $expected=(int)($prior['versao_resultante']??$prior['baseline_versao']);

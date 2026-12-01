@@ -5,6 +5,15 @@ tests/*
 !tests/topmaster_sistema_vencimento_versoes_postgres18_integration_test.php
 !tests/excluir_cliente_topgestor_postgres18_integration_test.php
 !tests/atualizacao_automatica_postgres18_integration_test.php
+!tests/atualizacao_automatica_historico_postgres18_integration_test.php
+!tests/atualizacao_automatica_contract_test.php
+!tests/atualizacao_automatica_executor_contract_test.php
+!tests/atualizacao_automatica_executor_test.php
+!tests/atualizacao_automatica_historico_contract_test.php
+!tests/atualizacao_automatica_historico_repository_test.php
+!tests/atualizacao_automatica_repository_test.php
+!tests/atualizacao_automatica_xtream_updater_test.php
+!tests/atualizar_status_sistemas_security_test.php
 migrations/*
 !migrations/012_criar_provedor_blocos.sql
 !migrations/013_criar_atualizacao_automatica_config.sql

@@ -39,3 +39,4 @@ $s=new StoreFake();$s->sistemas=[sis(1,1,'Ana'),sis(2,2,'Ana')];$s->falharPersis
 
 $fonte=file_get_contents(dirname(__DIR__).'/atualizacao_automatica_executor.php');ok(!str_contains($fonte,"'GP' => 5")&&!str_contains($fonte,'limitesPorProvedor'),'remove limites separados por provedor');
 $manualFonte=file_get_contents(dirname(__DIR__).'/atualizar_sistemas_cliente.php');ok(str_contains($manualFonte,'"success" => $falhas === 0')&&str_contains($manualFonte,'$falhas++'),'atualizacao manual nao informa sucesso quando a persistencia falha');
+$manualGeralFonte=file_get_contents(dirname(__DIR__).'/atualizar_status_sistemas.php');ok(str_contains($manualGeralFonte,'"success" => $falhas === 0')&&str_contains($manualGeralFonte,'$falhas++'),'atualizacao manual geral nao informa sucesso quando algum sistema falha');

@@ -140,7 +140,39 @@ additionalOk($retryRun === ['processed'=>1,'completed'=>1,'failed'=>0,'retried'=
 additionalOk($pdo->query("SELECT vencimento::text FROM sistemas WHERE id=101")->fetchColumn() === '2027-01-05', 'Invictus recebe vencimento real individual');
 additionalOk($pdo->query("SELECT vencimento::text FROM sistemas WHERE id=102")->fetchColumn() === '2026-12-06', 'falha preserva vencimento anterior');
 additionalOk($pdo->query("SELECT vencimento::text FROM sistemas WHERE id=104")->fetchColumn() === '2027-01-10', 'GP adicional participa da sincronizacao sob demanda');
-additionalOk((int)$pdo->query("SELECT COUNT(*) FROM topgestor_sincronizacoes_adicionais WHERE status='concluido' AND versao_resultante IS NOT NULL")->fetchColumn() === 2, 'historico registra versoes resultantes sem credenciais');
+$history = $pdo->query(<<<'SQL'
+    SELECT sistema_id, status, vencimento_anterior::text, vencimento_novo::text,
+           versao_anterior, versao_resultante, codigo_falha
+    FROM topgestor_sincronizacoes_adicionais
+    ORDER BY sistema_id
+    SQL)->fetchAll(PDO::FETCH_ASSOC);
+$history = array_map(static function (array $row): array {
+    $row['sistema_id'] = (int)$row['sistema_id'];
+    $row['versao_anterior'] = $row['versao_anterior'] === null ? null : (int)$row['versao_anterior'];
+    $row['versao_resultante'] = $row['versao_resultante'] === null ? null : (int)$row['versao_resultante'];
+    return $row;
+}, $history);
+$expectedHistory = [
+    ['sistema_id'=>101, 'status'=>'concluido', 'vencimento_anterior'=>'2026-12-05', 'vencimento_novo'=>'2027-01-05', 'versao_anterior'=>1, 'versao_resultante'=>2, 'codigo_falha'=>null],
+    ['sistema_id'=>102, 'status'=>'falhou', 'vencimento_anterior'=>'2026-12-06', 'vencimento_novo'=>null, 'versao_anterior'=>1, 'versao_resultante'=>null, 'codigo_falha'=>'CREDENCIAIS_INCOMPLETAS'],
+    ['sistema_id'=>104, 'status'=>'concluido', 'vencimento_anterior'=>'2026-12-08', 'vencimento_novo'=>'2027-01-10', 'versao_anterior'=>1, 'versao_resultante'=>2, 'codigo_falha'=>null],
+    ['sistema_id'=>105, 'status'=>'concluido', 'vencimento_anterior'=>'2026-12-09', 'vencimento_novo'=>'2027-01-09', 'versao_anterior'=>1, 'versao_resultante'=>2, 'codigo_falha'=>null],
+];
+if ($history !== $expectedHistory) {
+    fwrite(STDERR, 'HISTORICO_SANITIZADO='.json_encode($history, JSON_UNESCAPED_SLASHES).PHP_EOL);
+}
+additionalOk($history === $expectedHistory, 'historico registra vencimentos e versoes exatos de sucesso e falha');
+$historyColumns = $pdo->query(<<<'SQL'
+    SELECT column_name
+    FROM information_schema.columns
+    WHERE table_schema='public' AND table_name='topgestor_sincronizacoes_adicionais'
+    ORDER BY column_name
+    SQL)->fetchAll(PDO::FETCH_COLUMN);
+$forbiddenHistoryColumns = array_intersect(
+    $historyColumns,
+    ['usuario','username','senha','password','token','url','m3u_url','credenciais'],
+);
+additionalOk($forbiddenHistoryColumns === [], 'historico nao possui campos de usuario senha token ou URL');
 additionalOk((int)$pdo->query("SELECT ativo::int FROM clientes WHERE id=30")->fetchColumn() === 1, 'clientes.ativo e recalculado pelo mecanismo protegido');
 
 $secondContext = ['event_key'=>hash('sha256','delivery-2'), 'customer_id'=>778];

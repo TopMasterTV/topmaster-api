@@ -56,10 +56,10 @@ $shared=['usuario'=>'SHARED_USER','password'=>'SHARED_PASSWORD','data_de_vencime
 $sharedRest=static fn(): array => ['data'=>['id'=>9001]+$shared];
 $context=static fn(string $name,callable $rest): array => ['event_key'=>hash('sha256',$name),'customer_id'=>9001,'ordering_trusted'=>false,'reconcile_current_rest'=>true,'rest_confirmation'=>$rest];
 $baseline=$processor->process($shared,$context('delete-shared-baseline',$sharedRest),'write');
-exclusaoTopGestorOk($baseline['status']==='simulado'&&$baseline['matched_count']===2&&$baseline['writes_executed']===0,'credenciais compartilhadas estabelecem baseline para todos os clientes');
+exclusaoTopGestorOk($baseline['status']==='aplicado'&&$baseline['matched_count']===2&&$baseline['writes_executed']===2,'primeiro webhook aplica credenciais compartilhadas para todos os clientes');
 $applyContext=$context('delete-shared-apply',$sharedRest);
 $applied=$processor->process($shared,$applyContext,'write');
-exclusaoTopGestorOk($applied['status']==='aplicado'&&$applied['matched_count']===2&&$applied['writes_executed']===2,'renovacao atualiza todos os sistemas com usuario e senha identicos');
+exclusaoTopGestorOk($applied['status']==='aplicado'&&$applied['matched_count']===2&&$applied['writes_executed']===0,'confirmacao seguinte preserva sistemas ja atualizados com usuario e senha identicos');
 $duplicate=$processor->process($shared,$applyContext,'write');
 exclusaoTopGestorOk(($duplicate['code']??null)==='EVENT_DUPLICATE'&&$duplicate['writes_executed']===0,'evento repetido permanece idempotente');
 $historyBefore=(int)$pdo->query('SELECT COUNT(*) FROM topgestor_webhook_resultados WHERE sistema_id IN (2100,2200)')->fetchColumn();
@@ -84,9 +84,9 @@ $noMatch=$processor->process($future,$futureContext('future-no-match'),'write');
 exclusaoTopGestorOk($noMatch['status']==='sem_correspondencia'&&$noMatch['writes_executed']===0,'renovacao sem correspondencia nao modifica cadastros');
 $pdo->exec("INSERT INTO clientes(id,nome) VALUES(2003,'CADASTRO FUTURO'); INSERT INTO sistemas(id,cliente_id,usuario,senha,vencimento,marcador) VALUES(2400,2003,'FUTURE_USER','FUTURE_PASSWORD','2099-02-01','futuro')");
 $futureBaseline=$processor->process($future,$futureContext('future-baseline'),'write');
-exclusaoTopGestorOk($futureBaseline['status']==='simulado'&&$futureBaseline['matched_count']===1,'cadastro posterior entra conservadoramente no proximo baseline');
+exclusaoTopGestorOk($futureBaseline['status']==='aplicado'&&$futureBaseline['matched_count']===1&&$futureBaseline['writes_executed']===1,'primeiro webhook do cadastro posterior aplica o baseline operacional bloqueado');
 $futureApplied=$processor->process($future,$futureContext('future-apply'),'write');
-exclusaoTopGestorOk($futureApplied['status']==='aplicado'&&$futureApplied['writes_executed']===1&&$pdo->query("SELECT vencimento::text FROM sistemas WHERE id=2400")->fetchColumn()==='2099-05-01','cadastro posterior participa das renovacoes seguintes');
+exclusaoTopGestorOk($futureApplied['status']==='aplicado'&&$futureApplied['writes_executed']===0&&$pdo->query("SELECT vencimento::text FROM sistemas WHERE id=2400")->fetchColumn()==='2099-05-01','cadastro posterior permanece consistente nas confirmacoes seguintes');
 
 $pdo->exec("INSERT INTO clientes(id,nome) VALUES(2004,'ROLLBACK DELETE'); INSERT INTO sistemas(id,cliente_id,usuario,senha,vencimento,marcador) VALUES(2500,2004,'ROLLBACK_USER','ROLLBACK_PASSWORD','2099-06-01','rollback')");
 $pdo->exec("CREATE FUNCTION fail_client_delete() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN IF OLD.id=2004 THEN RAISE EXCEPTION ''TEST_ONLY_DELETE_ROLLBACK''; END IF; RETURN OLD; END'; CREATE TRIGGER fail_client_delete BEFORE DELETE ON clientes FOR EACH ROW EXECUTE FUNCTION fail_client_delete()");

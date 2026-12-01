@@ -69,6 +69,7 @@ $stmt = $pdo->prepare("
         whatsapp,
         plano,
         link_pagamento,
+        ativo,
         admin_id,
         tipo_cliente
     FROM clientes

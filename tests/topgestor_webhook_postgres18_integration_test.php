@@ -39,7 +39,7 @@ $dsn=sprintf('pgsql:host=%s;port=%d;dbname=%s',$host,(int)($parts['port']??5432)
 $pdo=new PDO($dsn,(string)($parts['user']??''),(string)($parts['pass']??''),[PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION,PDO::ATTR_DEFAULT_FETCH_MODE=>PDO::FETCH_ASSOC]);
 $pdo->exec('DROP SCHEMA public CASCADE; CREATE SCHEMA public');
 $staleRole=$pdo->query("SELECT 1 FROM pg_roles WHERE rolname='topgestor_test_restricted'")->fetchColumn();
-if($staleRole!==false){$pdo->exec('DROP OWNED BY topgestor_test_restricted');$pdo->exec('DROP ROLE topgestor_test_restricted');}
+if($staleRole!==false){$pdo->exec('DROP ROLE topgestor_test_restricted');}
 $pdo->exec(<<<'SQL'
 CREATE TABLE clientes(id INTEGER PRIMARY KEY,nome TEXT NOT NULL,ativo BOOLEAN NOT NULL DEFAULT TRUE);
 CREATE TABLE sistemas(id INTEGER PRIMARY KEY,cliente_id INTEGER NOT NULL REFERENCES clientes(id),usuario TEXT NOT NULL,senha TEXT NOT NULL,vencimento DATE,marcador TEXT);
@@ -237,7 +237,14 @@ $serialized=json_encode([$simulation,$duplicate,$recovered,$abaRecovery,$pdo->qu
 foreach(['USUARIO_EXATO_FIXTURE','SENHA_EXATA_FIXTURE','OUTRA_SENHA_FIXTURE'] as $secret)topgestorPgOk(is_string($serialized)&&!str_contains($serialized,$secret),'resultados e historico nao expõem credenciais');
 topgestorPgOk((int)$pdo->query("SELECT COUNT(*) FROM information_schema.columns WHERE table_name IN ('topgestor_webhook_eventos','topgestor_webhook_resultados') AND column_name IN ('usuario','senha','token','assinatura')")->fetchColumn()===0,'schema persistente nao possui colunas de credenciais ou assinatura');
 
-$pdo->exec('DROP OWNED BY topgestor_test_restricted');
-$pdo->exec('DROP ROLE topgestor_test_restricted');
+$pdo->exec(<<<'SQL'
+REVOKE USAGE,SELECT ON SEQUENCE public.topgestor_webhook_eventos_id_seq,public.topgestor_webhook_resultados_id_seq FROM topgestor_test_restricted;
+REVOKE SELECT,INSERT,UPDATE ON public.topgestor_webhook_eventos,public.topgestor_webhook_resultados FROM topgestor_test_restricted;
+REVOKE SELECT ON public.topmaster_sistema_vencimento_versoes FROM topgestor_test_restricted;
+REVOKE SELECT (id,cliente_id,usuario,senha,vencimento), UPDATE (vencimento) ON public.sistemas FROM topgestor_test_restricted;
+REVOKE SELECT (id,ativo), UPDATE (ativo) ON public.clientes FROM topgestor_test_restricted;
+REVOKE USAGE ON SCHEMA public FROM topgestor_test_restricted;
+DROP ROLE topgestor_test_restricted;
+SQL);
 
 fwrite(STDOUT,"TOPGESTOR_WEBHOOK_POSTGRES18_TEST_PASS\n");

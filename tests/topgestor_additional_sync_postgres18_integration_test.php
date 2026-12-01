@@ -186,13 +186,102 @@ $updater2->results = [
 ];
 $updater2->beforeReturn = static function (int $id) use ($pdo): void {
     if ($id === 101) {
+        $pdo->beginTransaction();
         $pdo->exec("SET LOCAL topmaster.vencimento_origem='manual'");
         $pdo->exec("UPDATE sistemas SET vencimento=DATE '2027-03-01' WHERE id=101");
+        $pdo->commit();
     }
 };
-$concurrent = (new TopGestorAdditionalSyncWorker($pdo, $updater2, $key))->run(10);
-additionalOk($concurrent['failed'] === 1 && $concurrent['completed'] === 1, 'conflito manual de um sistema nao impede outro trabalho individual');
-additionalOk($pdo->query("SELECT vencimento::text FROM sistemas WHERE id=101")->fetchColumn() === '2027-03-01', 'alteracao manual concorrente prevalece');
-additionalOk($pdo->query("SELECT vencimento::text FROM sistemas WHERE id=102")->fetchColumn() === '2027-02-06', 'outro sistema conclui com sua propria data');
+$worker2 = new TopGestorAdditionalSyncWorker($pdo, $updater2, $key);
+$rateLimited = $worker2->run(10);
+additionalOk($rateLimited === ['processed'=>2,'completed'=>0,'failed'=>0,'retried'=>2], 'intervalo minimo adia os dois hosts consultados recentemente');
+$secondDelivery = $secondContext['event_key'];
+$limitedStatement = $pdo->prepare(<<<'SQL'
+    SELECT sistema_id, status, codigo_falha
+    FROM topgestor_sincronizacoes_adicionais
+    WHERE delivery_hmac=:delivery
+    ORDER BY sistema_id
+    SQL);
+$limitedStatement->execute(['delivery'=>$secondDelivery]);
+$limitedJobs = $limitedStatement->fetchAll(PDO::FETCH_ASSOC);
+$expectedLimitedJobs = [
+    ['sistema_id'=>101, 'status'=>'pendente', 'codigo_falha'=>'PROVIDER_MINIMUM_INTERVAL'],
+    ['sistema_id'=>102, 'status'=>'pendente', 'codigo_falha'=>'PROVIDER_MINIMUM_INTERVAL'],
+];
+foreach ($limitedJobs as &$limitedJob) $limitedJob['sistema_id'] = (int)$limitedJob['sistema_id'];
+unset($limitedJob);
+if ($limitedJobs !== $expectedLimitedJobs) {
+    fwrite(STDERR, 'LIMITACAO_SANITIZADA='.json_encode($limitedJobs, JSON_UNESCAPED_SLASHES).PHP_EOL);
+}
+additionalOk($limitedJobs === $expectedLimitedJobs, 'trabalhos limitados permanecem pendentes com codigo seguro');
+$beforeRelease = $pdo->query(<<<'SQL'
+    SELECT s.id, s.vencimento::text, v.versao
+    FROM sistemas s
+    JOIN topmaster_sistema_vencimento_versoes v ON v.sistema_id=s.id
+    WHERE s.id IN (101,102)
+    ORDER BY s.id
+    SQL)->fetchAll(PDO::FETCH_ASSOC);
+foreach ($beforeRelease as &$row) {
+    $row['id'] = (int)$row['id'];
+    $row['versao'] = (int)$row['versao'];
+}
+unset($row);
+additionalOk($beforeRelease === [
+    ['id'=>101, 'vencimento'=>'2027-01-05', 'versao'=>2],
+    ['id'=>102, 'vencimento'=>'2026-12-06', 'versao'=>1],
+], 'limitacao nao altera vencimentos nem versoes');
+$pdo->exec("UPDATE topgestor_sincronizacoes_adicionais SET consulta_iniciada_em=clock_timestamp()-INTERVAL '6 seconds' WHERE consulta_iniciada_em IS NOT NULL");
+$releaseStatement = $pdo->prepare(<<<'SQL'
+    UPDATE topgestor_sincronizacoes_adicionais
+    SET disponivel_em=clock_timestamp()
+    WHERE delivery_hmac=:delivery AND status='pendente'
+    SQL);
+$releaseStatement->execute(['delivery'=>$secondDelivery]);
+$concurrent = $worker2->run(10);
+additionalOk($concurrent === ['processed'=>2,'completed'=>1,'failed'=>1,'retried'=>0], 'conflito manual de um sistema nao impede outro trabalho individual');
+$finalSystems = $pdo->query(<<<'SQL'
+    SELECT s.id, s.vencimento::text, v.versao, v.origem
+    FROM sistemas s
+    JOIN topmaster_sistema_vencimento_versoes v ON v.sistema_id=s.id
+    WHERE s.id IN (101,102)
+    ORDER BY s.id
+    SQL)->fetchAll(PDO::FETCH_ASSOC);
+foreach ($finalSystems as &$row) {
+    $row['id'] = (int)$row['id'];
+    $row['versao'] = (int)$row['versao'];
+}
+unset($row);
+if ($finalSystems !== [
+    ['id'=>101, 'vencimento'=>'2027-03-01', 'versao'=>3, 'origem'=>'manual'],
+    ['id'=>102, 'vencimento'=>'2027-02-06', 'versao'=>2, 'origem'=>'automatic'],
+]) {
+    fwrite(STDERR, 'SISTEMAS_FINAIS_SANITIZADOS='.json_encode($finalSystems, JSON_UNESCAPED_SLASHES).PHP_EOL);
+}
+additionalOk($finalSystems === [
+    ['id'=>101, 'vencimento'=>'2027-03-01', 'versao'=>3, 'origem'=>'manual'],
+    ['id'=>102, 'vencimento'=>'2027-02-06', 'versao'=>2, 'origem'=>'automatic'],
+], 'manual prevalece e trabalho independente atualiza data versao e origem');
+$finalJobsStatement = $pdo->prepare(<<<'SQL'
+    SELECT sistema_id, status, versao_anterior, versao_resultante, codigo_falha
+    FROM topgestor_sincronizacoes_adicionais
+    WHERE delivery_hmac=:delivery
+    ORDER BY sistema_id
+    SQL);
+$finalJobsStatement->execute(['delivery'=>$secondDelivery]);
+$finalJobs = $finalJobsStatement->fetchAll(PDO::FETCH_ASSOC);
+foreach ($finalJobs as &$row) {
+    $row['sistema_id'] = (int)$row['sistema_id'];
+    $row['versao_anterior'] = (int)$row['versao_anterior'];
+    $row['versao_resultante'] = $row['versao_resultante'] === null ? null : (int)$row['versao_resultante'];
+}
+unset($row);
+$expectedFinalJobs = [
+    ['sistema_id'=>101, 'status'=>'falhou', 'versao_anterior'=>2, 'versao_resultante'=>null, 'codigo_falha'=>'CONCURRENT_UPDATE'],
+    ['sistema_id'=>102, 'status'=>'concluido', 'versao_anterior'=>1, 'versao_resultante'=>2, 'codigo_falha'=>null],
+];
+if ($finalJobs !== $expectedFinalJobs) {
+    fwrite(STDERR, 'TRABALHOS_FINAIS_SANITIZADOS='.json_encode($finalJobs, JSON_UNESCAPED_SLASHES).PHP_EOL);
+}
+additionalOk($finalJobs === $expectedFinalJobs, 'historico separa conflito manual e conclusao independente');
 
 fwrite(STDOUT, "TOPGESTOR_ADDITIONAL_SYNC_POSTGRES18_PASS\n");

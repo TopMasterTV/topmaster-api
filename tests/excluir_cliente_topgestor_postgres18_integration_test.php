@@ -19,7 +19,7 @@ $dsn=sprintf('pgsql:host=%s;port=%d;dbname=%s',$host,(int)($parts['port']??5432)
 $pdo=new PDO($dsn,(string)($parts['user']??''),(string)($parts['pass']??''),[PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION,PDO::ATTR_DEFAULT_FETCH_MODE=>PDO::FETCH_ASSOC]);
 $pdo->exec('DROP SCHEMA public CASCADE; CREATE SCHEMA public');
 $pdo->exec(<<<'SQL'
-CREATE TABLE clientes(id INTEGER PRIMARY KEY,nome TEXT NOT NULL,ativo BOOLEAN NOT NULL DEFAULT TRUE);
+CREATE TABLE clientes(id INTEGER PRIMARY KEY,nome TEXT NOT NULL,vencimento DATE,ativo BOOLEAN NOT NULL DEFAULT TRUE);
 CREATE TABLE sistemas(
     id INTEGER PRIMARY KEY,
     cliente_id INTEGER NOT NULL REFERENCES clientes(id) ON DELETE CASCADE,

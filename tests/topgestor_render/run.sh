@@ -15,6 +15,8 @@ if (getenv("TOPGESTOR_TEST_ISOLATED") !== "1"
 php -l top_gestor_webhook_probe/src/Probe.php
 php -l top_gestor_webhook_probe/src/TopGestorPostgresProcessor.php
 php -l top_gestor_webhook_probe/src/TopGestorControlledRecovery.php
+php -l top_gestor_webhook_probe/src/TopGestorAdditionalSyncQueue.php
+php -l top_gestor_webhook_probe/src/TopGestorAdditionalSyncWorker.php
 php -l top_gestor_webhook_probe/public/index.php
 php -l top_gestor_webhook_probe/tests/run.php
 php -l excluir_cliente.php
@@ -36,6 +38,7 @@ php -l tests/atualizacao_automatica_historico_postgres18_integration_test.php
 php -l tests/topmaster_sistema_vencimento_versoes_postgres18_integration_test.php
 php -l tests/topgestor_webhook_postgres18_integration_test.php
 php -l tests/excluir_cliente_topgestor_postgres18_integration_test.php
+php -l tests/topgestor_additional_sync_postgres18_integration_test.php
 
 for rodada in 1 2; do
   echo "POSTGRES18_ISOLATED_SUITE_RUN_${rodada}_START"
@@ -53,6 +56,7 @@ for rodada in 1 2; do
   php tests/topmaster_sistema_vencimento_versoes_postgres18_integration_test.php
   php tests/topgestor_webhook_postgres18_integration_test.php
   php tests/excluir_cliente_topgestor_postgres18_integration_test.php
+  php tests/topgestor_additional_sync_postgres18_integration_test.php
   echo "POSTGRES18_ISOLATED_SUITE_RUN_${rodada}_PASS"
 done
 

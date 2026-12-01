@@ -48,29 +48,34 @@ $pdo = new PDO(
 );
 $pdo->exec('DROP SCHEMA public CASCADE; CREATE SCHEMA public');
 $pdo->exec(<<<'SQL'
+    CREATE TABLE admins(id INTEGER PRIMARY KEY);
     CREATE TABLE clientes(id INTEGER PRIMARY KEY, nome TEXT NOT NULL, ativo BOOLEAN NOT NULL DEFAULT FALSE);
-    CREATE TABLE provedor_blocos(id BIGINT PRIMARY KEY, nome TEXT NOT NULL);
-    CREATE TABLE modelos_sistemas(id INTEGER PRIMARY KEY, nome TEXT, bloco_id BIGINT REFERENCES provedor_blocos(id));
+    CREATE TABLE modelos_sistemas(id INTEGER PRIMARY KEY, nome TEXT);
     CREATE TABLE sistemas(
         id INTEGER PRIMARY KEY, cliente_id INTEGER NOT NULL REFERENCES clientes(id),
         modelo_id INTEGER REFERENCES modelos_sistemas(id), usuario TEXT, senha TEXT,
         url TEXT, m3u_url TEXT, status TEXT, exp_date BIGINT, vencimento DATE
     );
-    INSERT INTO provedor_blocos VALUES (1,'GP'),(2,'INVICTUS'),(3,'CYBER');
-    INSERT INTO modelos_sistemas VALUES (1,'GP',1),(2,'INVICTUS',2),(3,'CYBER',3);
+    SQL);
+foreach (range(12, 20) as $number) {
+    $matches = glob(sprintf('%s/migrations/%03d_*.sql', dirname(__DIR__), $number));
+    if (!is_array($matches) || count($matches) !== 1) throw new RuntimeException('Migration ausente ou ambigua: '.$number);
+    $sql = file_get_contents($matches[0]);
+    if (!is_string($sql)) throw new RuntimeException('Migration ilegivel: '.$number);
+    $pdo->exec($sql);
+}
+$pdo->exec(<<<'SQL'
+    INSERT INTO provedor_blocos(id,nome) VALUES (1,'GP'),(2,'INVICTUS'),(3,'CYBER');
+    INSERT INTO modelos_sistemas(id,nome,bloco_id) VALUES (1,'GP',1),(2,'INVICTUS',2),(3,'CYBER',3);
     INSERT INTO clientes VALUES (10,'A',FALSE),(20,'B',FALSE),(30,'C',TRUE);
     INSERT INTO sistemas VALUES
       (100,10,1,'MAIN_USER','MAIN_PASS','https://gp.invalid',NULL,NULL,NULL,'2026-12-10'),
       (101,10,2,'INV_USER','INV_PASS','https://inv.invalid',NULL,NULL,NULL,'2026-12-05'),
       (102,20,2,'INV_USER','INV_PASS','https://inv-secondary.invalid',NULL,NULL,NULL,'2026-12-06'),
       (103,20,3,'INV_USER','OTHER_PASS','https://cyber.invalid',NULL,NULL,NULL,'2026-12-07'),
-      (104,30,1,'GP_EXTRA','GP_EXTRA_PASS','https://gp.invalid',NULL,NULL,NULL,'2026-12-08');
+      (104,30,1,'GP_EXTRA','GP_EXTRA_PASS','https://gp.invalid',NULL,NULL,NULL,'2026-12-08'),
+      (105,30,3,'RETRY_USER','RETRY_PASS','https://retry.invalid',NULL,NULL,NULL,'2026-12-09');
     SQL);
-foreach (['016_criar_topmaster_sistema_vencimento_versoes.sql','020_criar_topgestor_sincronizacoes_adicionais.sql'] as $migration) {
-    $sql = file_get_contents(dirname(__DIR__).'/migrations/'.$migration);
-    if (!is_string($sql)) throw new RuntimeException('Migration ausente');
-    $pdo->exec($sql);
-}
 
 $key = 'TEST_ONLY_ADDITIONAL_CREDENTIAL_KEY_32_BYTES';
 $enqueuer = new TopGestorPdoAdditionalSyncEnqueuer($pdo, $key);
@@ -81,13 +86,14 @@ $customer = [
         ['id'=>'inv-duplicate','usuario'=>'INV_USER','senha'=>'INV_PASS','due_date'=>null],
         ['id'=>'main-duplicate','usuario'=>'MAIN_USER','senha'=>'MAIN_PASS'],
         ['id'=>'gp-additional','usuario'=>'GP_EXTRA','senha'=>'GP_EXTRA_PASS'],
+        ['id'=>'retry-additional','usuario'=>'RETRY_USER','senha'=>'RETRY_PASS'],
         ['id'=>'incomplete','usuario'=>'NO_PASSWORD'],
     ],
 ];
 $context = ['event_key'=>hash('sha256','delivery-1'), 'customer_id'=>777];
 $first = $enqueuer->enqueue($customer, $context);
-additionalOk($first['accesses_considered'] === 2 && $first['jobs_queued'] === 3, 'deduplica principal e pares repetidos e enfileira correspondencias globais exatas');
-additionalOk((int)$pdo->query('SELECT COUNT(*) FROM topgestor_sincronizacoes_adicionais')->fetchColumn() === 3, 'fila contem somente dois Invictus globais e um GP adicional');
+additionalOk($first['accesses_considered'] === 3 && $first['jobs_queued'] === 4, 'deduplica principal e pares repetidos e enfileira correspondencias globais exatas');
+additionalOk((int)$pdo->query('SELECT COUNT(*) FROM topgestor_sincronizacoes_adicionais')->fetchColumn() === 4, 'fila contem somente correspondencias exatas, incluindo GP e retry adicionais');
 additionalOk((int)$pdo->query('SELECT COUNT(*) FROM topgestor_sincronizacoes_adicionais WHERE sistema_id=103')->fetchColumn() === 0, 'senha divergente nunca e associada');
 $duplicate = $enqueuer->enqueue($customer, $context);
 additionalOk($duplicate['jobs_queued'] === 0, 'reentrega e idempotente por entrega acesso e sistema');
@@ -101,10 +107,20 @@ $updater->results = [
     101=>[$success('2027-01-05', 1799107200)],
     102=>[['status'=>'falha','codigo_falha'=>'CREDENCIAIS_INCOMPLETAS']],
     104=>[$success('2027-01-10', 1799539200)],
+    105=>[
+        ['status'=>'falha','codigo_falha'=>'TIMEOUT_PROVEDOR'],
+        $success('2027-01-09', 1799452800),
+    ],
 ];
 $worker = new TopGestorAdditionalSyncWorker($pdo, $updater, $key);
 $run = $worker->run(10);
-additionalOk($run === ['processed'=>3,'completed'=>2,'failed'=>1,'retried'=>0], 'falha permanente isolada nao impede sistemas seguintes');
+additionalOk($run === ['processed'=>4,'completed'=>2,'failed'=>1,'retried'=>1], 'falhas permanente e transitoria ficam isoladas por sistema');
+additionalOk((int)$pdo->query("SELECT tentativas FROM topgestor_sincronizacoes_adicionais WHERE sistema_id=105")->fetchColumn() === 1, 'tentativa transitoria e contabilizada');
+$retryScheduled = $pdo->query("SELECT disponivel_em >= criado_em + INTERVAL '50 seconds' FROM topgestor_sincronizacoes_adicionais WHERE sistema_id=105")->fetchColumn();
+additionalOk(in_array($retryScheduled, [true, 1, '1', 't'], true), 'primeiro retry respeita intervalo de aproximadamente um minuto');
+$pdo->exec("UPDATE topgestor_sincronizacoes_adicionais SET disponivel_em=clock_timestamp() WHERE sistema_id=105");
+$retryRun = $worker->run(1);
+additionalOk($retryRun === ['processed'=>1,'completed'=>1,'failed'=>0,'retried'=>0], 'retry posterior conclui somente o trabalho pendente');
 additionalOk($pdo->query("SELECT vencimento::text FROM sistemas WHERE id=101")->fetchColumn() === '2027-01-05', 'Invictus recebe vencimento real individual');
 additionalOk($pdo->query("SELECT vencimento::text FROM sistemas WHERE id=102")->fetchColumn() === '2026-12-06', 'falha preserva vencimento anterior');
 additionalOk($pdo->query("SELECT vencimento::text FROM sistemas WHERE id=104")->fetchColumn() === '2027-01-10', 'GP adicional participa da sincronizacao sob demanda');

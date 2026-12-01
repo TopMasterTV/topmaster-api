@@ -28,7 +28,11 @@ final class TopGestorAdditionalSyncWorker
             $job = $this->claim();
             if ($job === null) break;
             $processed++;
-            $result = $this->process($job);
+            try {
+                $result = $this->process($job);
+            } catch (Throwable) {
+                $result = $this->finishFailure($job, 'WORKER_JOB_EXCEPTION', false);
+            }
             $completed += $result === 'concluido' ? 1 : 0;
             $failed += $result === 'falhou' ? 1 : 0;
             $retried += $result === 'pendente' ? 1 : 0;
@@ -109,7 +113,11 @@ final class TopGestorAdditionalSyncWorker
             if (($providerResult['status'] ?? 'falha') === 'falha') {
                 $code = (string)($providerResult['codigo_falha'] ?? 'PROVIDER_UPDATE_FAILED');
                 $transient = in_array($code, self::TRANSIENT_FAILURES, true) && $attempt < self::MAX_ATTEMPTS;
-                return $this->finishFailure($job + ['tentativas'=>$attempt], $code, $transient);
+                return $this->finishFailure(
+                    array_replace($job, ['tentativas'=>$attempt]),
+                    $code,
+                    $transient,
+                );
             }
             return $this->persistSuccess($job, $baseline, $providerResult);
         } finally {

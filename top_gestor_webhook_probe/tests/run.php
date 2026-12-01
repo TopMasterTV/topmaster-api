@@ -74,6 +74,7 @@ function probe(
     ?TopGestorWebhookPersistenceProcessor $persistenceProcessor = null,
     string $persistenceMode = 'simulate',
     ?string $persistenceEventHmacKey = null,
+    ?TopGestorAdditionalSyncEnqueuer $additionalSyncEnqueuer = null,
 ): TopGestorWebhookProbe
 {
     return new TopGestorWebhookProbe(
@@ -84,6 +85,7 @@ function probe(
         $persistenceMode,
         $persistenceEventHmacKey,
         $globalAutomationEnabled,
+        $additionalSyncEnqueuer,
     );
 }
 
@@ -107,6 +109,10 @@ ok(TopGestorWebhookDiagnostic::isEnabled('1')===true,'modo diagnostico ativado s
 ok(TopGestorRenewalCapture::isEnabled(false)===false,'captura de renovacao desativada por padrao');
 ok(TopGestorRenewalCapture::isEnabled('true')===false,'captura exige valor exato');
 ok(TopGestorRenewalCapture::isEnabled('1')===true,'captura ativada somente por 1');
+ok(TopGestorAdditionalSyncFeature::isEnqueueEnabled(false)===false,'fila adicional desligada quando variavel ausente');
+ok(TopGestorAdditionalSyncFeature::isEnqueueEnabled('0')===false,'fila adicional desligada com valor 0');
+ok(TopGestorAdditionalSyncFeature::isEnqueueEnabled('1')===true,'fila adicional habilitada somente com valor 1');
+ok(TopGestorAdditionalSyncFeature::isEnqueueEnabled('true')===false,'fila adicional desligada com valor invalido');
 
 $diagnostic=diagnostic($jsonHeaders,'{}');$diagnosticLog=$diagnostic['logs'][0]??[];
 ok(($diagnosticLog['hmac_header_present']??true)===false,'diagnostico identifica HMAC ausente');
@@ -377,6 +383,31 @@ final class FakePilotSimulationProcessor implements TopGestorWebhookPersistenceP
         return ['status'=>'simulado','matched_count'=>1,
             'results'=>[['sistema_id'=>753,'cliente_id'=>470,'status'=>'simulado']],
             'writes_executed'=>0];
+    }
+}
+
+final class FakeMainWriteProcessor implements TopGestorWebhookPersistenceProcessor
+{
+    public int $calls = 0;
+
+    public function process(array $mainCustomer, array $eventContext, string $mode = 'simulate'): array
+    {
+        $this->calls++;
+        if ($mode !== 'write') {
+            throw new RuntimeException('WRITE_MODE_REQUIRED_IN_TEST');
+        }
+        return ['status'=>'aplicado','matched_count'=>1,'writes_executed'=>1];
+    }
+}
+
+final class FakeAdditionalSyncEnqueuer implements TopGestorAdditionalSyncEnqueuer
+{
+    public int $calls = 0;
+
+    public function enqueue(array $customer, array $eventContext): array
+    {
+        $this->calls++;
+        return ['accesses_considered'=>1,'jobs_queued'=>1];
     }
 }
 
@@ -652,6 +683,27 @@ ok($result['status']===200,'automacao global habilitada aceita cliente positivo 
 ok($api->customerIds===['999999'],'automacao global reconcilia pela REST o cliente do evento');
 ok($globalProcessor->calls===1&&($globalProcessor->contexts[0]['reconcile_current_rest']??false)===true&&is_callable($globalProcessor->contexts[0]['rest_confirmation']??null),'webhook global aciona processador com reconciliacao REST atual');
 ok(($result['body']['code']??'')==='PROBE_CONFIRMED','automacao global nao restringe produto ou cliente piloto');cleanup($dir);
+
+// Additional synchronization enqueue is independently opt-in and never gates the main write.
+$dir=directory('additional-disabled');$logs=[];$api=new FakeProbeApi(fixture('4409','Sistema GP',999999));
+$mainWrite=new FakeMainWriteProcessor();$disabledEnqueuer=new FakeAdditionalSyncEnqueuer();
+$configuredDisabledEnqueuer=TopGestorAdditionalSyncFeature::isEnqueueEnabled(false)?$disabledEnqueuer:null;
+$service=probe($api,$dir,$secret,$logs,null,true,$mainWrite,'write','TEST_ONLY_EVENT_HMAC_KEY_WITH_32_BYTES',$configuredDisabledEnqueuer);
+$additionalDisabled=signed($secret,999999,'additional-disabled');
+$result=$service->handle('POST','/webhooks/top-gestor',$jsonHeaders+['X-Hub-Signature-256'=>$additionalDisabled['signature']],$additionalDisabled['body']);
+ok($result['status']===200&&$mainWrite->calls===1,'webhook principal funciona com fila adicional desligada');
+ok($disabledEnqueuer->calls===0,'flag ausente nao enfileira trabalho adicional');cleanup($dir);
+
+$dir=directory('additional-enabled');$logs=[];$api=new FakeProbeApi(fixture('4409','Sistema GP',999999));
+$mainWrite=new FakeMainWriteProcessor();$enabledEnqueuer=new FakeAdditionalSyncEnqueuer();
+$configuredEnabledEnqueuer=TopGestorAdditionalSyncFeature::isEnqueueEnabled('1')?$enabledEnqueuer:null;
+$service=probe($api,$dir,$secret,$logs,null,true,$mainWrite,'write','TEST_ONLY_EVENT_HMAC_KEY_WITH_32_BYTES',$configuredEnabledEnqueuer);
+$additionalEnabled=signed($secret,999999,'additional-enabled');
+$headers=$jsonHeaders+['X-Hub-Signature-256'=>$additionalEnabled['signature']];
+$first=$service->handle('POST','/webhooks/top-gestor',$headers,$additionalEnabled['body']);
+$duplicate=$service->handle('POST','/webhooks/top-gestor',$headers,$additionalEnabled['body']);
+ok($first['status']===200&&$enabledEnqueuer->calls===1,'flag igual a 1 permite enfileiramento adicional');
+ok($duplicate['status']===200&&($duplicate['body']['code']??'')==='DUPLICATE_IGNORED'&&$enabledEnqueuer->calls===1,'flag adicional preserva idempotencia da entrega');cleanup($dir);
 
 // Explicitly validated panel renewal event.
 $dir=directory('panel-succeeded');$logs=[];$api=new FakeProbeApi(fixture());$service=probe($api,$dir,$secret,$logs);$panel=signed($secret,(int) TopGestorWebhookProbe::ALLOWED_CUSTOMER_ID,'panel-succeeded','renewal.panel_succeeded');

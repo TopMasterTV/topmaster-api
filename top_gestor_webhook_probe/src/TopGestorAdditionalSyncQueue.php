@@ -8,6 +8,14 @@ interface TopGestorAdditionalSyncEnqueuer
     public function enqueue(array $customer, array $eventContext): array;
 }
 
+final class TopGestorAdditionalSyncFeature
+{
+    public static function isEnqueueEnabled(mixed $value): bool
+    {
+        return $value === '1';
+    }
+}
+
 final class TopGestorPdoAdditionalSyncEnqueuer implements TopGestorAdditionalSyncEnqueuer
 {
     private const MAX_ACCESSES = 50;

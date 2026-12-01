@@ -254,6 +254,9 @@ try {
     }
 
     $globalAutomationEnabled = getenv('TOPGESTOR_GLOBAL_AUTOMATION_ENABLED') === '1';
+    $additionalSyncEnqueueEnabled = TopGestorAdditionalSyncFeature::isEnqueueEnabled(
+        getenv('TOPGESTOR_ADDITIONAL_SYNC_ENQUEUE_ENABLED'),
+    );
     if (!$globalAutomationEnabled) {
         $allowedCustomer = requiredProbeEnvironment('TOPGESTOR_ALLOWED_CUSTOMER_ID');
         if (!hash_equals(TopGestorWebhookProbe::ALLOWED_CUSTOMER_ID, $allowedCustomer)) throw new RuntimeException('PROBE_CONFIGURATION_INVALID');
@@ -292,7 +295,7 @@ try {
             $pilot,
             $globalAutomationEnabled,
         );
-        if ($globalAutomationEnabled) {
+        if ($globalAutomationEnabled && $additionalSyncEnqueueEnabled) {
             $additionalSyncEnqueuer = new TopGestorPdoAdditionalSyncEnqueuer(
                 $persistencePdo,
                 $credentialHmacKey,

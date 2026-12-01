@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 require_once dirname(__DIR__) . '/src/TopGestorPostgresProcessor.php';
+require_once dirname(__DIR__) . '/src/TopGestorAdditionalSyncQueue.php';
 require_once dirname(__DIR__) . '/src/TopGestorConnectionDiagnostic.php';
 require_once dirname(__DIR__) . '/src/Probe.php';
 require_once dirname(__DIR__) . '/src/TopGestorPilotSimulation.php';
@@ -268,6 +269,7 @@ try {
         ? new TopGestorRenewalCapture(requiredProbeEnvironment('TOPGESTOR_CAPTURE_CORRELATION_KEY'))
         : null;
     $persistenceProcessor = null;
+    $additionalSyncEnqueuer = null;
     $persistenceEventKey = null;
     $persistenceMode = getenv('TOPGESTOR_PERSISTENCE_MODE') ?: 'simulate';
     $persistenceUrl = getenv('TOPGESTOR_DATABASE_URL');
@@ -276,6 +278,8 @@ try {
     }
     if (is_string($persistenceUrl) && trim($persistenceUrl) !== '') {
         $persistenceEventKey = requiredProbeEnvironment('TOPGESTOR_EVENT_HMAC_KEY');
+        $persistencePdo = TopGestorRestrictedPdoFactory::connect(trim($persistenceUrl));
+        $credentialHmacKey = requiredProbeEnvironment('TOPGESTOR_CREDENTIAL_HMAC_KEY');
         $pilot = [
             'sistema_id'=>getenv('TOPGESTOR_PILOT_SYSTEM_ID') ?: null,
             'cliente_id'=>getenv('TOPGESTOR_PILOT_CLIENT_ID') ?: null,
@@ -283,11 +287,17 @@ try {
             'confirmed_expiration'=>getenv('TOPGESTOR_PILOT_CONFIRMED_EXPIRATION') ?: null,
         ];
         $persistenceProcessor = new TopGestorPdoWebhookProcessor(
-            TopGestorRestrictedPdoFactory::connect(trim($persistenceUrl)),
-            requiredProbeEnvironment('TOPGESTOR_CREDENTIAL_HMAC_KEY'),
+            $persistencePdo,
+            $credentialHmacKey,
             $pilot,
             $globalAutomationEnabled,
         );
+        if ($globalAutomationEnabled) {
+            $additionalSyncEnqueuer = new TopGestorPdoAdditionalSyncEnqueuer(
+                $persistencePdo,
+                $credentialHmacKey,
+            );
+        }
     }
     $probe = new TopGestorWebhookProbe(
         $apiClient, $guard, $secret, requiredProbeEnvironment('TOPGESTOR_EXPECTED_GP_PRODUCT_ID'),
@@ -299,6 +309,7 @@ try {
         $persistenceMode,
         $persistenceEventKey,
         $globalAutomationEnabled,
+        $additionalSyncEnqueuer,
     );
     $result = $probe->handle($method, $path, $safeHeaders, $rawBody);
     http_response_code($result['status']);

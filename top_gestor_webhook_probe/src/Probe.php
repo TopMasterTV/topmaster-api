@@ -328,6 +328,7 @@ final class TopGestorWebhookProbe
         private readonly string $persistenceMode = 'simulate',
         private readonly ?string $persistenceEventHmacKey = null,
         private readonly bool $globalAutomationEnabled = false,
+        private readonly ?TopGestorAdditionalSyncEnqueuer $additionalSyncEnqueuer = null,
     ) {
         if (strlen($this->webhookSecret) < 32) throw new InvalidArgumentException('WEBHOOK_SECRET_INVALID');
         if ($this->renewalCapture !== null && $this->renewalCapture->usesKey($this->webhookSecret)) {
@@ -386,6 +387,10 @@ final class TopGestorWebhookProbe
             $response = $this->apiClient->fetchCustomer((string)$customerId);
             $customer = $response['data'] ?? $response;
             if (!is_array($customer)) throw new RuntimeException('CUSTOMER_RESPONSE_INVALID');
+            if (!array_key_exists('accesses', $customer)
+                && isset($response['accesses']) && is_array($response['accesses'])) {
+                $customer['accesses'] = $response['accesses'];
+            }
             $apiCustomerId = $this->scalarText($customer['id'] ?? null);
             $product = $customer['product'] ?? null;
             $productId = is_array($product) ? $this->scalarText($product['id'] ?? null) : null;
@@ -401,9 +406,10 @@ final class TopGestorWebhookProbe
             if ($expiration === null) throw new RuntimeException('MAIN_EXPIRATION_INVALID');
             $changed = $this->baselineExpiration !== null ? $expiration !== $this->baselineExpiration : null;
             $persistenceResult = null;
+            $eventContext = null;
             if ($this->persistenceProcessor !== null) {
                 if ($this->persistenceEventHmacKey === null || strlen($this->persistenceEventHmacKey) < 32) throw new RuntimeException('PERSISTENCE_EVENT_KEY_INVALID');
-                $persistenceResult = $this->persistenceProcessor->process($customer, [
+                $eventContext = [
                     'event_key'=>hash_hmac('sha256',$deliveryId,$this->persistenceEventHmacKey),
                     'event_type'=>$event,
                     'customer_id'=>(int)$customerId,
@@ -413,8 +419,27 @@ final class TopGestorWebhookProbe
                     'rest_confirmation'=>$this->globalAutomationEnabled
                         ? fn (): array => $this->apiClient->fetchCustomer((string)$customerId)
                         : null,
-                ], $this->persistenceMode);
+                ];
+                $persistenceResult = $this->persistenceProcessor->process(
+                    $customer,
+                    $eventContext,
+                    $this->persistenceMode,
+                );
                 if (($persistenceResult['status']??'falha') === 'falha') throw new RuntimeException('PERSISTENCE_PROCESSING_FAILED');
+            }
+            $additionalSync = null;
+            if ($this->globalAutomationEnabled && $this->additionalSyncEnqueuer !== null
+                && is_array($eventContext) && $this->persistenceMode === 'write') {
+                try {
+                    $additionalSync = ['status'=>'enqueued']
+                        + $this->additionalSyncEnqueuer->enqueue($customer, $eventContext);
+                } catch (Throwable) {
+                    // O principal ja foi confirmado e persistido. Falha de fila nunca o reverte.
+                    // Libera apenas a guarda efemera para que uma reentrega possa refazer a fila;
+                    // o evento principal permanece protegido pela idempotencia persistente.
+                    $this->deliveryGuard->release($deliveryId);
+                    $additionalSync = ['status'=>'failed', 'code'=>'ADDITIONAL_SYNC_ENQUEUE_FAILED'];
+                }
             }
             if ($this->renewalCapture !== null) {
                 $comparison = $this->baselineExpiration === null ? null : ($expiration <=> $this->baselineExpiration);
@@ -427,6 +452,7 @@ final class TopGestorWebhookProbe
                     'code'=>'RENEWAL_CAPTURE_CONFIRMED','request_id'=>$requestId,'database_accessed'=>false]];
             }
             ($this->logger)($safeLog + ['result'=>'probe_confirmed','main_product_id_hash'=>$this->safeHash($productId),'persistence'=>$persistenceResult,
+                'additional_sync'=>$additionalSync,
                 'main_product_name'=>$productName,'main_expiration'=>$expiration,'source_updated_at_present'=>$updatedAt !== null,
                 'baseline_present'=>$this->baselineExpiration !== null,'expiration_changed_from_baseline'=>$changed,'database_accessed'=>false]);
             return ['status'=>200,'body'=>['accepted'=>true,'code'=>'PROBE_CONFIRMED','request_id'=>$requestId,

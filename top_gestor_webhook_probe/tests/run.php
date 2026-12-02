@@ -438,6 +438,14 @@ final class FakeAdditionalAccessDiagnosticLimiter implements TopGestorAdditional
 }
 
 $diagnosticSecret = 'TEST_ONLY_ADDITIONAL_DIAGNOSTIC_SECRET_32_BYTES';
+$diagnosticHeaders = static function (string $secret, ?int $at = null): array {
+    $timestamp = (string)($at ?? time());
+    $message = 'POST'."\n".TopGestorAdditionalAccessDiagnostic::PATH."\n".$timestamp;
+    return [
+        'X-Topmaster-Diagnostic-Timestamp'=>$timestamp,
+        'X-Topmaster-Diagnostic-Signature'=>'sha256='.hash_hmac('sha256', $message, $secret),
+    ];
+};
 $diagnosticApi = new FakeProbeApi(['data'=>[
     'id'=>143502,
     'usuario'=>'MAIN_DIAGNOSTIC_USER',
@@ -462,14 +470,21 @@ $additionalDiagnostic = new TopGestorAdditionalAccessDiagnostic(
 $unauthorizedDiagnostic = $additionalDiagnostic->handle(
     'POST',
     TopGestorAdditionalAccessDiagnostic::PATH,
-    ['Authorization'=>'Bearer invalid'],
+    $diagnosticHeaders('invalid-secret-that-is-not-the-configured-one'),
 );
 ok($unauthorizedDiagnostic['status']===401&&$diagnosticApi->calls===0&&$diagnosticReader->calls===0,
     'diagnostico adicional rejeita autenticacao antes de REST ou banco');
+$staleDiagnostic = $additionalDiagnostic->handle(
+    'POST',
+    TopGestorAdditionalAccessDiagnostic::PATH,
+    $diagnosticHeaders($diagnosticSecret, time()-301),
+);
+ok($staleDiagnostic['status']===401&&$diagnosticApi->calls===0&&$diagnosticReader->calls===0,
+    'diagnostico adicional rejeita assinatura expirada antes de REST ou banco');
 $additionalDiagnosticResult = $additionalDiagnostic->handle(
     'POST',
     TopGestorAdditionalAccessDiagnostic::PATH,
-    ['Authorization'=>'Bearer '.$diagnosticSecret],
+    $diagnosticHeaders($diagnosticSecret),
 );
 $additionalIndicators = $additionalDiagnosticResult['body'];
 ok($additionalDiagnosticResult['status']===200, 'diagnostico adicional autenticado conclui uma unica leitura');
@@ -493,7 +508,7 @@ foreach (['MAIN_DIAGNOSTIC_USER','MAIN_DIAGNOSTIC_PASSWORD','INVICTUS_DIAGNOSTIC
 $repeatedDiagnostic = $additionalDiagnostic->handle(
     'POST',
     TopGestorAdditionalAccessDiagnostic::PATH,
-    ['Authorization'=>'Bearer '.$diagnosticSecret],
+    $diagnosticHeaders($diagnosticSecret),
 );
 ok($repeatedDiagnostic['status']===409&&$diagnosticApi->calls===1,
     'diagnostico adicional limita o deploy a uma unica consulta REST');
@@ -508,7 +523,7 @@ $absentDiagnostic = new TopGestorAdditionalAccessDiagnostic(
     new FakeAdditionalAccessDiagnosticLimiter(),
 );
 $absentResult = $absentDiagnostic->handle('POST', TopGestorAdditionalAccessDiagnostic::PATH,
-    ['Authorization'=>'Bearer '.$diagnosticSecret]);
+    $diagnosticHeaders($diagnosticSecret));
 ok($absentResult['body'] === [
     'accesses_location'=>'absent',
     'accesses_count'=>0,
@@ -526,7 +541,7 @@ $failedDiagnostic = new TopGestorAdditionalAccessDiagnostic(
     new FakeAdditionalAccessDiagnosticLimiter(),
 );
 $failedResult = $failedDiagnostic->handle('POST', TopGestorAdditionalAccessDiagnostic::PATH,
-    ['Authorization'=>'Bearer '.$diagnosticSecret]);
+    $diagnosticHeaders($diagnosticSecret));
 ok($failedResult === ['status'=>503,'body'=>['error'=>'DIAGNOSTIC_UNAVAILABLE']],
     'diagnostico adicional sanitiza resposta REST inesperada');
 ok(!str_contains((string)json_encode($failedResult),'PRIVATE_REST_RESPONSE_OR_TOKEN'),

@@ -132,20 +132,24 @@ The test uses a fake API client and makes no external request.
 
 The temporary REST diagnostic is fixed in code to external customer `143502`,
 local client `470`, and system `756`. It accepts only
-`POST /diagnostics/top-gestor/additional-accesses/mateus`, requires an
-independent bearer secret of at least 32 non-whitespace bytes, performs one
-read-only REST request, and atomically refuses every later request in the same
-deployment. It returns only the six sanitized access indicators.
+`POST /diagnostics/top-gestor/additional-accesses/mateus`. Authentication uses
+an HMAC-SHA256 over `method + newline + path + newline + unix timestamp`, with
+the existing `TOPGESTOR_WEBHOOK_SECRET`. The request supplies the timestamp in
+`X-Topmaster-Diagnostic-Timestamp` and `sha256=<hex>` in
+`X-Topmaster-Diagnostic-Signature`; timestamps outside five minutes are
+rejected. The endpoint performs one read-only REST request and atomically
+refuses every later request in the same deployment. It returns only the six
+sanitized access indicators. The Top Gestor REST token is never accepted as
+inbound authentication.
 
 Temporary webhook configuration:
 
 ```text
 TOPGESTOR_ADDITIONAL_ACCESS_DIAGNOSTIC_ENABLED=1
-TOPGESTOR_ADDITIONAL_ACCESS_DIAGNOSTIC_SECRET=<independent random secret>
 ```
 
 Keep the additional enqueue flag disabled while running the diagnostic. After
-one successful response, remove both diagnostic variables and deploy the same
+one successful response, remove the diagnostic activation variable and deploy the same
 revision again; the endpoint then fails closed without touching the normal
 webhook route.
 

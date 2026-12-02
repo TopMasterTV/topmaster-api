@@ -59,13 +59,13 @@ final class TopGestorAdditionalAccessDiagnostic
     public const INVICTUS_SYSTEM_ID = 756;
 
     public function __construct(
-        private readonly string $administrativeSecret,
+        private readonly string $webhookSecret,
         private readonly TopGestorProbeApiClient $apiClient,
         private readonly TopGestorAdditionalAccessSystemReader $systems,
         private readonly TopGestorAdditionalAccessDiagnosticLimiter $limiter,
     ) {
-        if (strlen($this->administrativeSecret) < 32 || preg_match('/\s/', $this->administrativeSecret) !== 0) {
-            throw new InvalidArgumentException('ADDITIONAL_ACCESS_DIAGNOSTIC_SECRET_INVALID');
+        if (strlen($this->webhookSecret) < 32) {
+            throw new InvalidArgumentException('ADDITIONAL_ACCESS_DIAGNOSTIC_AUTH_INVALID');
         }
     }
 
@@ -75,9 +75,12 @@ final class TopGestorAdditionalAccessDiagnostic
         if ($method !== 'POST' || $path !== self::PATH) return $this->failure(404);
         $normalized = [];
         foreach ($headers as $name=>$value) $normalized[strtolower(trim($name))] = trim($value);
-        $authorization = $normalized['authorization'] ?? '';
-        if (!str_starts_with($authorization, 'Bearer ')
-            || !hash_equals($this->administrativeSecret, substr($authorization, 7))) {
+        $timestamp = $normalized['x-topmaster-diagnostic-timestamp'] ?? '';
+        $signature = $normalized['x-topmaster-diagnostic-signature'] ?? '';
+        if (!preg_match('/\A[0-9]{10}\z/', $timestamp)
+            || abs(time() - (int)$timestamp) > 300
+            || !preg_match('/\Asha256=([a-f0-9]{64})\z/', $signature, $matches)
+            || !hash_equals(hash_hmac('sha256', $method."\n".$path."\n".$timestamp, $this->webhookSecret), $matches[1])) {
             return $this->failure(401);
         }
         if (!$this->limiter->claim()) return $this->failure(409);

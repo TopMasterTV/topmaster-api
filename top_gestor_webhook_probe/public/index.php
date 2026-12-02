@@ -133,16 +133,16 @@ if ($method === 'POST' && $path === TopGestorAdditionalAccessDiagnostic::PATH) {
         if (getenv('TOPGESTOR_ADDITIONAL_ACCESS_DIAGNOSTIC_ENABLED') !== '1') {
             throw new RuntimeException('DIAGNOSTIC_DISABLED');
         }
-        $secret = getenv('TOPGESTOR_ADDITIONAL_ACCESS_DIAGNOSTIC_SECRET');
+        $webhookSecret = getenv('TOPGESTOR_WEBHOOK_SECRET');
         $databaseUrl = getenv('TOPGESTOR_DATABASE_URL');
         $apiToken = getenv('TOPGESTOR_API_TOKEN');
-        if (!is_string($secret) || !is_string($databaseUrl) || trim($databaseUrl) === ''
+        if (!is_string($webhookSecret) || !is_string($databaseUrl) || trim($databaseUrl) === ''
             || !is_string($apiToken) || trim($apiToken) === '') {
             throw new RuntimeException('DIAGNOSTIC_CONFIGURATION_INVALID');
         }
         $claimDirectory = getenv('TOPGESTOR_DELIVERY_DIR') ?: sys_get_temp_dir().'/topgestor-webhook-probe-deliveries';
         $diagnostic = new TopGestorAdditionalAccessDiagnostic(
-            $secret,
+            $webhookSecret,
             new TopGestorProbeCurlApiClient(trim($apiToken)),
             new TopGestorPdoAdditionalAccessSystemReader(
                 TopGestorRestrictedPdoFactory::connect(trim($databaseUrl)),

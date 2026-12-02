@@ -80,6 +80,11 @@ exigirAtualizacaoAutomatica(
         && str_ends_with((string) $consulta['atualizado_em'], '-03:00'),
     'horarios sao devolvidos inequivocamente em America/Sao_Paulo'
 );
+exigirAtualizacaoAutomatica(
+    $consulta['proxima_execucao_grupo'] === null
+        && $consulta['proxima_execucao_tipo'] === null,
+    'estado sem proxima execucao nao inventa grupo'
+);
 
 $ativaDb = new AtualizacaoAutomaticaDatabaseFake();
 $ativaDb->resultados = [
@@ -95,6 +100,11 @@ $ativaDb->resultados = [
 ];
 $ativacao = (new AtualizacaoAutomaticaConfigRepository($ativaDb))->ativar(7);
 exigirAtualizacaoAutomatica($ativacao['alterada'] === true, 'ativacao altera estado desativado');
+exigirAtualizacaoAutomatica(
+    $ativacao['estado']['proxima_execucao_grupo'] === 'M'
+        && $ativacao['estado']['proxima_execucao_tipo'] === 'grade',
+    'endpoint descreve a proxima execucao com a mesma grade do executor'
+);
 exigirAtualizacaoAutomatica(
     $ativaDb->inicios === 1 && $ativaDb->commits === 1 && $ativaDb->rollbacks === 0,
     'ativacao confirma uma transacao'

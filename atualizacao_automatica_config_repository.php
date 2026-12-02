@@ -2,6 +2,8 @@
 
 declare(strict_types=1);
 
+require_once __DIR__ . '/atualizacao_automatica_executor.php';
+
 interface AtualizacaoAutomaticaDatabase
 {
     public function beginTransaction(): void;
@@ -244,11 +246,20 @@ final class AtualizacaoAutomaticaConfigRepository
     /** @param array<string,mixed> $estado @return array<string,bool|int|string|null> */
     private function normalizarEstado(array $estado): array
     {
+        $proximaExecucao = $this->formatarHorario($estado['proxima_execucao'] ?? null);
+        $proximaGrade = null;
+        if ($proximaExecucao !== null) {
+            $hora = (int) (new DateTimeImmutable($proximaExecucao))
+                ->setTimezone(new DateTimeZone(self::TIMEZONE))->format('G');
+            $proximaGrade = AtualizacaoAutomaticaGrade::descricaoDaHora($hora);
+        }
         return [
             'ativada' => $this->valorBooleano($estado['ativada'] ?? false),
             'ativado_em' => $this->formatarHorario($estado['ativado_em'] ?? null),
             'desativado_em' => $this->formatarHorario($estado['desativado_em'] ?? null),
-            'proxima_execucao' => $this->formatarHorario($estado['proxima_execucao'] ?? null),
+            'proxima_execucao' => $proximaExecucao,
+            'proxima_execucao_grupo' => $proximaGrade['grupo'] ?? null,
+            'proxima_execucao_tipo' => $proximaGrade['tipo'] ?? null,
             'versao_ciclo' => (int) ($estado['versao_ciclo'] ?? 0),
             'atualizado_em' => $this->formatarHorario($estado['atualizado_em'] ?? null),
             'atualizado_por_admin_id' => isset($estado['atualizado_por_admin_id'])

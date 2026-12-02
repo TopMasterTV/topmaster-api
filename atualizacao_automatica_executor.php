@@ -25,6 +25,9 @@ final class AtualizacaoAutomaticaGrade {
         return self::GRUPOS[$hora];
     }
     public static function horarioDeRecuperacao(int $hora): bool { return $hora >= 21 && $hora <= 23; }
+    public static function descricaoDaHora(int $hora): array {
+        return ['grupo'=>self::grupoDaHora($hora),'tipo'=>self::horarioDeRecuperacao($hora)?'recuperacao':'grade'];
+    }
     public static function inicialNormalizada(string $nome): string {
         $texto = strtr(trim($nome), [
             'Á'=>'A','À'=>'A','Â'=>'A','Ã'=>'A','Ä'=>'A','á'=>'A','à'=>'A','â'=>'A','ã'=>'A','ä'=>'A',

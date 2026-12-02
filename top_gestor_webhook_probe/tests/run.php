@@ -411,6 +411,152 @@ final class FakeAdditionalSyncEnqueuer implements TopGestorAdditionalSyncEnqueue
     }
 }
 
+// Temporary, sanitized observation of additional accesses for customer 36.
+$observationLog = static function (array $logs): ?array {
+    foreach ($logs as $log) {
+        if (($log['result'] ?? null) === 'additional_accesses_structure_observed') return $log;
+    }
+    return null;
+};
+
+$nestedFixture = fixture(customerId: 36);
+$nestedFixture['data']['accesses'] = [
+    ['username'=>'USER_FIXTURE', 'password'=>'PASSWORD_FIXTURE'],
+    ['usuario'=>'ADDITIONAL_USER', 'senha'=>'ADDITIONAL_PASSWORD'],
+    ['username'=>'INCOMPLETE_USER'],
+    'INVALID_ACCESS',
+];
+$nestedEvent = signed($secret, 36, 'delivery-observation-nested');
+$nestedDirectory = directory('observation-nested');
+$nestedLogs = [];
+$nestedResult = probe(
+    new FakeProbeApi($nestedFixture),
+    $nestedDirectory,
+    $secret,
+    $nestedLogs,
+    globalAutomationEnabled: true,
+)->handle(
+    'POST',
+    '/webhooks/top-gestor',
+    $jsonHeaders + ['X-Hub-Signature-256'=>$nestedEvent['signature']],
+    $nestedEvent['body'],
+);
+$nestedObservation = $observationLog($nestedLogs);
+ok($nestedResult['status']===200&&($nestedResult['body']['code']??'')==='PROBE_CONFIRMED', 'observacao preserva resposta HTTP normal');
+ok(($nestedObservation['accesses_location']??null)==='customer.accesses', 'observacao reconhece customer.accesses antes da normalizacao');
+ok(($nestedObservation['accesses_count']??null)===4, 'observacao conta todos os acessos sem registrar conteudo');
+ok(($nestedObservation['accesses_with_required_fields']??null)===2, 'observacao conta acessos com os campos obrigatorios');
+ok(($nestedObservation['primary_credentials_present']??null)===true, 'observacao identifica presenca das credenciais principais');
+ok(($nestedObservation['primary_present_in_accesses']??null)===true, 'observacao identifica principal entre os acessos');
+$encodedNestedLogs = json_encode($nestedLogs);
+foreach (['USER_FIXTURE','PASSWORD_FIXTURE','ADDITIONAL_USER','ADDITIONAL_PASSWORD','INCOMPLETE_USER'] as $forbidden) {
+    ok(is_string($encodedNestedLogs)&&!str_contains($encodedNestedLogs,$forbidden), 'observacao nao registra credenciais');
+}
+cleanup($nestedDirectory);
+
+$rootFixture = fixture(customerId: 36);
+unset($rootFixture['data']['accesses']);
+$rootFixture['accesses'] = [['username'=>'ROOT_USER', 'password'=>'ROOT_PASSWORD']];
+$rootEvent = signed($secret, 36, 'delivery-observation-root');
+$rootDirectory = directory('observation-root');
+$rootLogs = [];
+$rootResult = probe(
+    new FakeProbeApi($rootFixture),
+    $rootDirectory,
+    $secret,
+    $rootLogs,
+    globalAutomationEnabled: true,
+)->handle(
+    'POST',
+    '/webhooks/top-gestor',
+    $jsonHeaders + ['X-Hub-Signature-256'=>$rootEvent['signature']],
+    $rootEvent['body'],
+);
+$rootObservation = $observationLog($rootLogs);
+ok($rootResult['status']===200&&($rootResult['body']['code']??'')==='PROBE_CONFIRMED', 'normalizacao de root.accesses preserva processamento');
+ok(($rootObservation['accesses_location']??null)==='root.accesses', 'observacao reconhece root.accesses antes da normalizacao');
+ok(($rootObservation['accesses_count']??null)===1&&($rootObservation['accesses_with_required_fields']??null)===1, 'observacao contabiliza root.accesses');
+ok(($rootObservation['primary_present_in_accesses']??null)===false, 'observacao distingue acesso adicional do principal');
+$encodedRootLogs = json_encode($rootLogs);
+ok(is_string($encodedRootLogs)&&!str_contains($encodedRootLogs,'ROOT_USER')&&!str_contains($encodedRootLogs,'ROOT_PASSWORD'), 'root.accesses permanece sanitizado');
+cleanup($rootDirectory);
+
+$invalidFixture = fixture(customerId: 36);
+$invalidFixture['data']['accesses'] = ['not'=>'a-list'];
+$invalidEvent = signed($secret, 36, 'delivery-observation-invalid');
+$invalidDirectory = directory('observation-invalid');
+$invalidLogs = [];
+$invalidResult = probe(
+    new FakeProbeApi($invalidFixture),
+    $invalidDirectory,
+    $secret,
+    $invalidLogs,
+    globalAutomationEnabled: true,
+)->handle(
+    'POST',
+    '/webhooks/top-gestor',
+    $jsonHeaders + ['X-Hub-Signature-256'=>$invalidEvent['signature']],
+    $invalidEvent['body'],
+);
+$invalidObservation = $observationLog($invalidLogs);
+ok($invalidResult['status']===200&&($invalidObservation['accesses_location']??null)==='invalid', 'estrutura invalida e observada sem interromper webhook');
+ok(($invalidObservation['accesses_count']??null)===0&&($invalidObservation['accesses_with_required_fields']??null)===0, 'estrutura invalida nao produz contagens enganosas');
+cleanup($invalidDirectory);
+
+$otherCustomerFixture = fixture(customerId: 37);
+$otherCustomerEvent = signed($secret, 37, 'delivery-observation-other-customer');
+$otherCustomerDirectory = directory('observation-other-customer');
+$otherCustomerLogs = [];
+$otherCustomerResult = probe(
+    new FakeProbeApi($otherCustomerFixture),
+    $otherCustomerDirectory,
+    $secret,
+    $otherCustomerLogs,
+    globalAutomationEnabled: true,
+)->handle(
+    'POST',
+    '/webhooks/top-gestor',
+    $jsonHeaders + ['X-Hub-Signature-256'=>$otherCustomerEvent['signature']],
+    $otherCustomerEvent['body'],
+);
+ok($otherCustomerResult['status']===200&&$observationLog($otherCustomerLogs)===null, 'observacao nao registra informacoes de outros clientes');
+cleanup($otherCustomerDirectory);
+
+$failingObservationFixture = fixture(customerId: 36);
+$failingObservationEvent = signed($secret, 36, 'delivery-observation-logger-failure');
+$failingObservationDirectory = directory('observation-logger-failure');
+$failingObservationLogs = [];
+$mainWriteProcessor = new FakeMainWriteProcessor();
+$failingObservationProbe = new TopGestorWebhookProbe(
+    new FakeProbeApi($failingObservationFixture),
+    new TopGestorProbeDeliveryGuard($failingObservationDirectory, $secret),
+    $secret,
+    '4409',
+    'Sistema GP',
+    '2027-01-25',
+    static function (array $metadata) use (&$failingObservationLogs): void {
+        if (($metadata['result'] ?? null) === 'additional_accesses_structure_observed') {
+            throw new RuntimeException('OBSERVATION_LOGGER_FAILURE');
+        }
+        $failingObservationLogs[] = $metadata;
+    },
+    null,
+    $mainWriteProcessor,
+    'write',
+    'TEST_ONLY_PERSISTENCE_EVENT_KEY_32_BYTES',
+    true,
+    null,
+);
+$failingObservationResult = $failingObservationProbe->handle(
+    'POST',
+    '/webhooks/top-gestor',
+    $jsonHeaders + ['X-Hub-Signature-256'=>$failingObservationEvent['signature']],
+    $failingObservationEvent['body'],
+);
+ok($failingObservationResult['status']===200&&($failingObservationResult['body']['code']??'')==='PROBE_CONFIRMED', 'falha da observacao nao altera resposta HTTP');
+ok($mainWriteProcessor->calls===1, 'falha da observacao nao impede persistencia principal');
+cleanup($failingObservationDirectory);
+
 $connectionDiagnosticSecret = 'TEST_ONLY_CONNECTION_DIAGNOSTIC_SECRET_32_BYTES';
 $connectionCheckCalls = 0;
 $connectionDiagnostic = new TopGestorConnectionDiagnostic(

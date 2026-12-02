@@ -399,7 +399,7 @@ final class TopGestorWebhookProbe
             $expiration = $this->validDate($customer['data_de_vencimento'] ?? null);
             $updatedAt = $this->scalarText($customer['updated_at'] ?? null);
             if ($apiCustomerId !== $customerId) throw new RuntimeException('API_CUSTOMER_MISMATCH');
-            if ($apiCustomerId === '36') {
+            if ($apiCustomerId === '143528') {
                 try {
                     ($this->logger)([
                         'component'=>'top_gestor_webhook_probe',

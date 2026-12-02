@@ -181,7 +181,7 @@ final class AtualizacaoAutomaticaPdoStore implements AtualizacaoAutomaticaExecut
 }
 
 final class AtualizacaoAutomaticaXtreamUpdater implements AtualizacaoAutomaticaSistemaUpdater {
-    public function __construct(private readonly PDO $pdo, private readonly int $timeout=10, private readonly ?Closure $transporte=null, private readonly ?Closure $persistencia=null) {}
+    public function __construct(private readonly PDO $pdo, private readonly int $timeout=15, private readonly ?Closure $transporte=null, private readonly ?Closure $persistencia=null) {}
     public function atualizar(array $s): array {
         $consulta=$this->prepararConsulta($s);
         if ($consulta===null) return $this->falha('CREDENCIAIS_INCOMPLETAS','URL, usuario ou senha ausente');
@@ -228,7 +228,7 @@ final class AtualizacaoAutomaticaXtreamUpdater implements AtualizacaoAutomaticaS
     private function consultar(string $api): array {
         if ($this->transporte!==null) return ($this->transporte)($api,$this->timeout);
         $ch=curl_init($api);
-        curl_setopt_array($ch,[CURLOPT_RETURNTRANSFER=>true,CURLOPT_FOLLOWLOCATION=>true,CURLOPT_CONNECTTIMEOUT=>$this->timeout,CURLOPT_TIMEOUT=>$this->timeout,CURLOPT_HTTPGET=>true]);
+        curl_setopt_array($ch,[CURLOPT_RETURNTRANSFER=>true,CURLOPT_FOLLOWLOCATION=>true,CURLOPT_CONNECTTIMEOUT=>$this->timeout,CURLOPT_TIMEOUT=>$this->timeout,CURLOPT_HTTPGET=>true,CURLOPT_USERAGENT=>'Mozilla/5.0']);
         $corpo=curl_exec($ch); $erro=curl_errno($ch); $http=(int)curl_getinfo($ch,CURLINFO_RESPONSE_CODE); curl_close($ch);
         if ($erro!==0) return ['ok'=>false,'codigo'=>$erro===CURLE_OPERATION_TIMEDOUT?'TIMEOUT_PROVEDOR':'ERRO_TRANSPORTE_PROVEDOR','detalhe'=>$erro===CURLE_OPERATION_TIMEDOUT?'Tempo limite ao consultar provedor':'Falha segura de transporte ao consultar provedor'];
         if ($http<200||$http>=300) return ['ok'=>false,'codigo'=>'HTTP_PROVEDOR','detalhe'=>'Provedor respondeu HTTP '.$http];

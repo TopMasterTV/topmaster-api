@@ -17,6 +17,7 @@ final class UpdaterFake implements AtualizacaoAutomaticaSistemaUpdater{public ar
 function sis(int $cliente,int $sistema,string $nome):array{return ['cliente_id'=>$cliente,'sistema_id'=>$sistema,'cliente_nome'=>$nome,'provedor'=>'qualquer'];}
 
 foreach([0=>'A',1=>'B',2=>'C',8=>'IJ',9=>'KL',14=>'QR',17=>'UV',19=>'XY',20=>'Z',21=>'#',23=>'#']as$h=>$g)ok(AtualizacaoAutomaticaGrade::grupoDaHora($h)===$g,"grade da hora {$h}");
+foreach([0=>'A',1=>'B',2=>'C',3=>'D',4=>'E',5=>'F',6=>'G',7=>'H',8=>'IJ',9=>'KL',10=>'M',11=>'N',12=>'O',13=>'P',14=>'QR',15=>'S',16=>'T',17=>'UV',18=>'W',19=>'XY',20=>'Z',21=>'#',22=>'#',23=>'#']as$h=>$g){$d=AtualizacaoAutomaticaGrade::descricaoDaHora($h);ok($d['grupo']===$g&&$d['tipo']===($h>=21?'recuperacao':'grade'),"descricao da hora {$h}");}
 ok(AtualizacaoAutomaticaGrade::inicialNormalizada('Álvaro')==='A','normaliza acento');
 ok(AtualizacaoAutomaticaGrade::inicialNormalizada('Çesar')==='C','normaliza cedilha');
 ok(AtualizacaoAutomaticaGrade::inicialNormalizada('123 Cliente')==='#','nome numerico vai para recuperacao');

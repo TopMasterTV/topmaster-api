@@ -4,8 +4,13 @@ declare(strict_types=1);
 
 require_once dirname(__DIR__).'/src/TopGestorPostgresProcessor.php';
 require_once dirname(__DIR__).'/src/TopGestorAdditionalSyncWorker.php';
-require_once dirname(__DIR__, 2).'/sistema_vencimento_persistencia.php';
-require_once dirname(__DIR__, 2).'/atualizacao_automatica_executor.php';
+
+$applicationRoot = dirname(__DIR__);
+if (!is_file($applicationRoot.'/sistema_vencimento_persistencia.php')) {
+    $applicationRoot = dirname(__DIR__, 2);
+}
+require_once $applicationRoot.'/sistema_vencimento_persistencia.php';
+require_once $applicationRoot.'/atualizacao_automatica_executor.php';
 
 $databaseUrl = getenv('TOPGESTOR_DATABASE_URL');
 $credentialKey = getenv('TOPGESTOR_CREDENTIAL_HMAC_KEY');

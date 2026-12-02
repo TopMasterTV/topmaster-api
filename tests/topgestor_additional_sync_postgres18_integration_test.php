@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 require_once dirname(__DIR__).'/sistema_vencimento_persistencia.php';
 require_once dirname(__DIR__).'/atualizacao_automatica_executor.php';
+require_once dirname(__DIR__).'/top_gestor_webhook_probe/src/TopGestorAdditionalSyncScope.php';
 require_once dirname(__DIR__).'/top_gestor_webhook_probe/src/TopGestorAdditionalSyncQueue.php';
 require_once dirname(__DIR__).'/top_gestor_webhook_probe/src/TopGestorAdditionalSyncWorker.php';
 
@@ -283,5 +284,42 @@ if ($finalJobs !== $expectedFinalJobs) {
     fwrite(STDERR, 'TRABALHOS_FINAIS_SANITIZADOS='.json_encode($finalJobs, JSON_UNESCAPED_SLASHES).PHP_EOL);
 }
 additionalOk($finalJobs === $expectedFinalJobs, 'historico separa conflito manual e conclusao independente');
+
+$pilotScope = new TopGestorAdditionalSyncScope('777:10');
+$pilotEnqueuer = new TopGestorPdoAdditionalSyncEnqueuer($pdo, $key, $pilotScope);
+$pilotContext = ['event_key'=>hash('sha256','delivery-pilot-scope'), 'customer_id'=>777];
+$pilotQueued = $pilotEnqueuer->enqueue([
+    'usuario'=>'PILOT_MAIN','password'=>'PILOT_MAIN_PASSWORD',
+    'accesses'=>[['usuario'=>'INV_USER','senha'=>'INV_PASS']],
+], $pilotContext);
+additionalOk($pilotQueued === ['accesses_considered'=>1,'jobs_queued'=>1],
+    'enfileirador piloto restringe correspondencia global ao cliente local vinculado');
+$pilotSystemIds = $pdo->prepare(<<<'SQL'
+    SELECT sistema_id FROM topgestor_sincronizacoes_adicionais
+    WHERE delivery_hmac=:delivery ORDER BY sistema_id
+    SQL);
+$pilotSystemIds->execute(['delivery'=>$pilotContext['event_key']]);
+additionalOk(array_map('intval',$pilotSystemIds->fetchAll(PDO::FETCH_COLUMN)) === [101],
+    'enfileirador piloto nao cria trabalho para outro cliente com credenciais iguais');
+
+$outsideContext = ['event_key'=>hash('sha256','delivery-outside-scope'), 'customer_id'=>778];
+$enqueuer->enqueue([
+    'usuario'=>'OUTSIDE_MAIN','password'=>'OUTSIDE_MAIN_PASSWORD',
+    'accesses'=>[['usuario'=>'INV_USER','senha'=>'INV_PASS']],
+], $outsideContext);
+$pdo->exec("UPDATE topgestor_sincronizacoes_adicionais SET consulta_iniciada_em=clock_timestamp()-INTERVAL '6 seconds' WHERE consulta_iniciada_em IS NOT NULL");
+$pilotUpdater = new AdditionalFakeUpdater();
+$pilotUpdater->results = [101=>[$success('2027-04-01', 1806537600)]];
+$pilotWorker = new TopGestorAdditionalSyncWorker($pdo, $pilotUpdater, $key, $pilotScope);
+$pilotRun = $pilotWorker->run(10);
+additionalOk($pilotRun === ['processed'=>1,'completed'=>1,'failed'=>0,'retried'=>0]
+    && $pilotUpdater->calls === [101], 'worker piloto processa somente o escopo externo e local autorizado');
+$outsidePending = $pdo->prepare(<<<'SQL'
+    SELECT COUNT(*) FROM topgestor_sincronizacoes_adicionais
+    WHERE delivery_hmac=:delivery AND status='pendente'
+    SQL);
+$outsidePending->execute(['delivery'=>$outsideContext['event_key']]);
+additionalOk((int)$outsidePending->fetchColumn()===2,
+    'worker piloto deixa trabalhos externos ao escopo intocados e pendentes');
 
 fwrite(STDOUT, "TOPGESTOR_ADDITIONAL_SYNC_POSTGRES18_PASS\n");

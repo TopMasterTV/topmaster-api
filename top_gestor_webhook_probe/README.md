@@ -127,3 +127,43 @@ php top_gestor_webhook_probe/tests/run.php
 ```
 
 The test uses a fake API client and makes no external request.
+
+## Mateus additional-sync completion gate
+
+The temporary REST diagnostic is fixed in code to external customer `143502`,
+local client `470`, and system `756`. It accepts only
+`POST /diagnostics/top-gestor/additional-accesses/mateus`, requires an
+independent bearer secret of at least 32 non-whitespace bytes, performs one
+read-only REST request, and atomically refuses every later request in the same
+deployment. It returns only the six sanitized access indicators.
+
+Temporary webhook configuration:
+
+```text
+TOPGESTOR_ADDITIONAL_ACCESS_DIAGNOSTIC_ENABLED=1
+TOPGESTOR_ADDITIONAL_ACCESS_DIAGNOSTIC_SECRET=<independent random secret>
+```
+
+Keep the additional enqueue flag disabled while running the diagnostic. After
+one successful response, remove both diagnostic variables and deploy the same
+revision again; the endpoint then fails closed without touching the normal
+webhook route.
+
+The controlled queue rollout requires the same scope in both services:
+
+```text
+TOPGESTOR_ADDITIONAL_SYNC_SCOPE=143502:470
+```
+
+Configure the scope on the webhook before setting
+`TOPGESTOR_ADDITIONAL_SYNC_ENQUEUE_ENABLED=1`, and configure it on the
+additional-sync Cron Job before its next execution. The webhook only matches
+systems owned by local client `470`; the worker only claims jobs carrying both
+external customer `143502` and local client `470`. Existing out-of-scope queue
+rows remain untouched.
+
+Rollback is configuration-only: remove or set the enqueue flag to a value
+other than exactly `1`. The principal webhook remains operational and the
+worker scope continues to prevent out-of-scope claims. Do not remove the scope
+while the controlled rollout is active; a missing or malformed scope makes
+worker startup fail with `ADDITIONAL_SYNC_CONFIGURATION_INVALID`.

@@ -24,6 +24,7 @@ final class TopGestorPdoAdditionalSyncEnqueuer implements TopGestorAdditionalSyn
     public function __construct(
         private readonly PDO $pdo,
         private readonly string $credentialHmacKey,
+        private readonly ?TopGestorAdditionalSyncScope $scope = null,
     ) {
         if (strlen($this->credentialHmacKey) < 32) {
             throw new InvalidArgumentException('CREDENTIAL_HMAC_KEY_INVALID');
@@ -41,6 +42,10 @@ final class TopGestorPdoAdditionalSyncEnqueuer implements TopGestorAdditionalSyn
         if (!is_string($delivery) || preg_match('/\A[a-f0-9]{64}\z/', $delivery) !== 1
             || $customerId === false) {
             throw new InvalidArgumentException('ADDITIONAL_SYNC_CONTEXT_INVALID');
+        }
+        $localClientId = $this->scope?->localClientFor((int)$customerId);
+        if ($this->scope !== null && $localClientId === null) {
+            throw new RuntimeException('ADDITIONAL_SYNC_SCOPE_REJECTED');
         }
 
         $accesses = $customer['accesses'] ?? [];
@@ -66,7 +71,7 @@ final class TopGestorPdoAdditionalSyncEnqueuer implements TopGestorAdditionalSyn
             $seen[$accessHmac] = true;
 
             $accessId = $this->accessId($access['id'] ?? $access['access_id'] ?? null);
-            $matches = $this->matchingSystems($credentials);
+            $matches = $this->matchingSystems($credentials, $localClientId);
             if (count($matches) > self::MAX_MATCHES_PER_ACCESS) {
                 throw new RuntimeException('ADDITIONAL_MATCHES_LIMIT_EXCEEDED');
             }
@@ -85,9 +90,10 @@ final class TopGestorPdoAdditionalSyncEnqueuer implements TopGestorAdditionalSyn
     }
 
     /** @param array{usuario:string,senha:string} $credentials */
-    private function matchingSystems(array $credentials): array
+    private function matchingSystems(array $credentials, ?int $localClientId): array
     {
-        $statement = $this->pdo->prepare(<<<'SQL'
+        $clientPredicate = $localClientId === null ? '' : ' AND s.cliente_id = :cliente_id';
+        $statement = $this->pdo->prepare(<<<SQL
             SELECT
                 s.id AS sistema_id,
                 s.cliente_id,
@@ -101,9 +107,11 @@ final class TopGestorPdoAdditionalSyncEnqueuer implements TopGestorAdditionalSyn
             LEFT JOIN public.provedor_blocos AS b ON b.id = m.bloco_id
             WHERE s.usuario = :usuario
               AND s.senha = :senha
+              {$clientPredicate}
             ORDER BY s.id
             LIMIT 101
             SQL);
+        if ($localClientId !== null) $credentials['cliente_id'] = $localClientId;
         $statement->execute($credentials);
         return $statement->fetchAll(PDO::FETCH_ASSOC);
     }

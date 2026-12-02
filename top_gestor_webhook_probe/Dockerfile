@@ -19,6 +19,8 @@ RUN php -l /app/src/Probe.php \
     && php -l /app/src/TopGestorPostgresProcessor.php \
     && php -l /app/src/TopGestorControlledRecovery.php \
     && php -l /app/src/TopGestorAdditionalSyncQueue.php \
+    && php -l /app/src/TopGestorAdditionalSyncScope.php \
+    && php -l /app/src/TopGestorAdditionalAccessDiagnostic.php \
     && php -l /app/src/TopGestorAdditionalSyncWorker.php \
     && php -l /app/bin/process_additional_sync.php \
     && php -l /app/sistema_vencimento_persistencia.php \

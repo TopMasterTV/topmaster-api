@@ -387,6 +387,7 @@ final class TopGestorWebhookProbe
             $response = $this->apiClient->fetchCustomer((string)$customerId);
             $customer = $response['data'] ?? $response;
             if (!is_array($customer)) throw new RuntimeException('CUSTOMER_RESPONSE_INVALID');
+            $customerBeforeAccessNormalization = $customer;
             if (!array_key_exists('accesses', $customer)
                 && isset($response['accesses']) && is_array($response['accesses'])) {
                 $customer['accesses'] = $response['accesses'];
@@ -398,6 +399,16 @@ final class TopGestorWebhookProbe
             $expiration = $this->validDate($customer['data_de_vencimento'] ?? null);
             $updatedAt = $this->scalarText($customer['updated_at'] ?? null);
             if ($apiCustomerId !== $customerId) throw new RuntimeException('API_CUSTOMER_MISMATCH');
+            if ($apiCustomerId === '36') {
+                try {
+                    ($this->logger)([
+                        'component'=>'top_gestor_webhook_probe',
+                        'result'=>'additional_accesses_structure_observed',
+                    ] + $this->additionalAccessObservation($customerBeforeAccessNormalization, $response));
+                } catch (Throwable) {
+                    // Observabilidade temporaria nunca interfere no webhook principal.
+                }
+            }
             if ($this->renewalCapture !== null) $mainAccessIndicators = $this->mainAccessIndicators($customer);
             if (!$this->globalAutomationEnabled
                 && ($productId !== $this->expectedProductId || $productName !== $this->expectedProductName)) {
@@ -509,6 +520,70 @@ final class TopGestorWebhookProbe
                 && ($password['filled'] || $senha['filled'])
                 && $expirationValid,
         ];
+    }
+    /**
+     * @param array<string, mixed> $customer
+     * @param array<string, mixed> $response
+     * @return array{
+     *   accesses_location:string,
+     *   accesses_count:int,
+     *   accesses_with_required_fields:int,
+     *   primary_credentials_present:bool,
+     *   primary_present_in_accesses:bool
+     * }
+     */
+    private function additionalAccessObservation(array $customer, array $response): array
+    {
+        $location = 'absent';
+        $accesses = [];
+        if (array_key_exists('accesses', $customer)) {
+            if (is_array($customer['accesses']) && array_is_list($customer['accesses'])) {
+                $location = 'customer.accesses';
+                $accesses = $customer['accesses'];
+            } else {
+                $location = 'invalid';
+            }
+        } elseif (array_key_exists('accesses', $response)) {
+            if (is_array($response['accesses']) && array_is_list($response['accesses'])) {
+                $location = 'root.accesses';
+                $accesses = $response['accesses'];
+            } else {
+                $location = 'invalid';
+            }
+        }
+
+        $primary = $this->accessCredentials($customer);
+        $valid = 0;
+        $primaryPresent = false;
+        foreach ($accesses as $access) {
+            if (!is_array($access)) continue;
+            $credentials = $this->accessCredentials($access);
+            if ($credentials === null) continue;
+            $valid++;
+            if ($primary !== null
+                && hash_equals($primary['usuario'], $credentials['usuario'])
+                && hash_equals($primary['senha'], $credentials['senha'])) {
+                $primaryPresent = true;
+            }
+        }
+
+        return [
+            'accesses_location'=>$location,
+            'accesses_count'=>count($accesses),
+            'accesses_with_required_fields'=>$valid,
+            'primary_credentials_present'=>$primary !== null,
+            'primary_present_in_accesses'=>$primaryPresent,
+        ];
+    }
+    /** @param array<string, mixed> $source @return array{usuario:string,senha:string}|null */
+    private function accessCredentials(array $source): ?array
+    {
+        $user = $source['usuario'] ?? $source['username'] ?? null;
+        $password = $source['password'] ?? $source['senha'] ?? null;
+        if (!is_string($user) || trim($user) === '' || !is_string($password) || trim($password) === '') {
+            return null;
+        }
+        return ['usuario'=>$user, 'senha'=>$password];
     }
     /** @param array<string, mixed> $source @return array{present:bool,filled:bool} */
     private function textIndicator(array $source, string $field): array

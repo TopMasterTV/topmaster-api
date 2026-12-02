@@ -411,7 +411,7 @@ final class FakeAdditionalSyncEnqueuer implements TopGestorAdditionalSyncEnqueue
     }
 }
 
-// Temporary, sanitized observation for Top Gestor customer 143528 (local customer 36).
+// Temporary, sanitized observation for Top Gestor customers 143528 and 143502.
 $observationLog = static function (array $logs): ?array {
     foreach ($logs as $log) {
         if (($log['result'] ?? null) === 'additional_accesses_structure_observed') return $log;
@@ -454,10 +454,10 @@ foreach (['USER_FIXTURE','PASSWORD_FIXTURE','ADDITIONAL_USER','ADDITIONAL_PASSWO
 }
 cleanup($nestedDirectory);
 
-$rootFixture = fixture(customerId: 143528);
+$rootFixture = fixture(customerId: 143502);
 unset($rootFixture['data']['accesses']);
 $rootFixture['accesses'] = [['username'=>'ROOT_USER', 'password'=>'ROOT_PASSWORD']];
-$rootEvent = signed($secret, 143528, 'delivery-observation-root');
+$rootEvent = signed($secret, 143502, 'delivery-observation-root');
 $rootDirectory = directory('observation-root');
 $rootLogs = [];
 $rootResult = probe(

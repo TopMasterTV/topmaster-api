@@ -411,6 +411,148 @@ final class FakeAdditionalSyncEnqueuer implements TopGestorAdditionalSyncEnqueue
     }
 }
 
+final class FakeAdditionalAccessSystemReader implements TopGestorAdditionalAccessSystemReader
+{
+    public int $calls = 0;
+    /** @param array{usuario:string,senha:string}|null $credentials */
+    public function __construct(private readonly ?array $credentials) {}
+    public function credentialsFor(int $systemId, int $clientId): ?array
+    {
+        $this->calls++;
+        ok($systemId === 756 && $clientId === 470, 'diagnostico consulta somente sistema e cliente fixos');
+        return $this->credentials;
+    }
+}
+
+final class FakeAdditionalAccessDiagnosticLimiter implements TopGestorAdditionalAccessDiagnosticLimiter
+{
+    public int $calls = 0;
+    public function __construct(private bool $available = true) {}
+    public function claim(): bool
+    {
+        $this->calls++;
+        if (!$this->available) return false;
+        $this->available = false;
+        return true;
+    }
+}
+
+$diagnosticSecret = 'TEST_ONLY_ADDITIONAL_DIAGNOSTIC_SECRET_32_BYTES';
+$diagnosticHeaders = static function (string $secret, ?int $at = null): array {
+    $timestamp = (string)($at ?? time());
+    $message = 'POST'."\n".TopGestorAdditionalAccessDiagnostic::PATH."\n".$timestamp;
+    return [
+        'X-Topmaster-Diagnostic-Timestamp'=>$timestamp,
+        'X-Topmaster-Diagnostic-Signature'=>'sha256='.hash_hmac('sha256', $message, $secret),
+    ];
+};
+$diagnosticApi = new FakeProbeApi(['data'=>[
+    'id'=>143502,
+    'usuario'=>'MAIN_DIAGNOSTIC_USER',
+    'password'=>'MAIN_DIAGNOSTIC_PASSWORD',
+    'accesses'=>[
+        ['usuario'=>'MAIN_DIAGNOSTIC_USER','senha'=>'MAIN_DIAGNOSTIC_PASSWORD'],
+        ['username'=>'INVICTUS_DIAGNOSTIC_USER','password'=>'INVICTUS_DIAGNOSTIC_PASSWORD'],
+        ['usuario'=>'INCOMPLETE_DIAGNOSTIC_USER'],
+    ],
+]]);
+$diagnosticReader = new FakeAdditionalAccessSystemReader([
+    'usuario'=>'INVICTUS_DIAGNOSTIC_USER',
+    'senha'=>'INVICTUS_DIAGNOSTIC_PASSWORD',
+]);
+$diagnosticLimiter = new FakeAdditionalAccessDiagnosticLimiter();
+$additionalDiagnostic = new TopGestorAdditionalAccessDiagnostic(
+    $diagnosticSecret,
+    $diagnosticApi,
+    $diagnosticReader,
+    $diagnosticLimiter,
+);
+$unauthorizedDiagnostic = $additionalDiagnostic->handle(
+    'POST',
+    TopGestorAdditionalAccessDiagnostic::PATH,
+    $diagnosticHeaders('invalid-secret-that-is-not-the-configured-one'),
+);
+ok($unauthorizedDiagnostic['status']===401&&$diagnosticApi->calls===0&&$diagnosticReader->calls===0,
+    'diagnostico adicional rejeita autenticacao antes de REST ou banco');
+$staleDiagnostic = $additionalDiagnostic->handle(
+    'POST',
+    TopGestorAdditionalAccessDiagnostic::PATH,
+    $diagnosticHeaders($diagnosticSecret, time()-301),
+);
+ok($staleDiagnostic['status']===401&&$diagnosticApi->calls===0&&$diagnosticReader->calls===0,
+    'diagnostico adicional rejeita assinatura expirada antes de REST ou banco');
+$additionalDiagnosticResult = $additionalDiagnostic->handle(
+    'POST',
+    TopGestorAdditionalAccessDiagnostic::PATH,
+    $diagnosticHeaders($diagnosticSecret),
+);
+$additionalIndicators = $additionalDiagnosticResult['body'];
+ok($additionalDiagnosticResult['status']===200, 'diagnostico adicional autenticado conclui uma unica leitura');
+ok(array_keys($additionalIndicators)===[
+    'accesses_location','accesses_count','accesses_with_required_fields',
+    'primary_credentials_present','primary_present_in_accesses','invictus_756_present',
+], 'diagnostico adicional retorna somente os seis indicadores sanitizados');
+ok($additionalIndicators===[
+    'accesses_location'=>'customer.accesses',
+    'accesses_count'=>3,
+    'accesses_with_required_fields'=>2,
+    'primary_credentials_present'=>true,
+    'primary_present_in_accesses'=>true,
+    'invictus_756_present'=>true,
+], 'diagnostico adicional usa aliases e comparacao exata do enfileirador');
+ok($diagnosticApi->customerIds===['143502'], 'diagnostico REST aceita somente o cliente externo fixo');
+$diagnosticSerialized = json_encode($additionalDiagnosticResult);
+foreach (['MAIN_DIAGNOSTIC_USER','MAIN_DIAGNOSTIC_PASSWORD','INVICTUS_DIAGNOSTIC_USER','INVICTUS_DIAGNOSTIC_PASSWORD'] as $forbidden) {
+    ok(is_string($diagnosticSerialized)&&!str_contains($diagnosticSerialized,$forbidden), 'diagnostico adicional nao devolve dados sensiveis');
+}
+$repeatedDiagnostic = $additionalDiagnostic->handle(
+    'POST',
+    TopGestorAdditionalAccessDiagnostic::PATH,
+    $diagnosticHeaders($diagnosticSecret),
+);
+ok($repeatedDiagnostic['status']===409&&$diagnosticApi->calls===1,
+    'diagnostico adicional limita o deploy a uma unica consulta REST');
+
+$absentApi = new FakeProbeApi(['data'=>[
+    'id'=>143502,'usuario'=>'MAIN_USER','password'=>'MAIN_PASSWORD',
+]]);
+$absentDiagnostic = new TopGestorAdditionalAccessDiagnostic(
+    $diagnosticSecret,
+    $absentApi,
+    new FakeAdditionalAccessSystemReader(['usuario'=>'INV_USER','senha'=>'INV_PASSWORD']),
+    new FakeAdditionalAccessDiagnosticLimiter(),
+);
+$absentResult = $absentDiagnostic->handle('POST', TopGestorAdditionalAccessDiagnostic::PATH,
+    $diagnosticHeaders($diagnosticSecret));
+ok($absentResult['body'] === [
+    'accesses_location'=>'absent',
+    'accesses_count'=>0,
+    'accesses_with_required_fields'=>0,
+    'primary_credentials_present'=>true,
+    'primary_present_in_accesses'=>false,
+    'invictus_756_present'=>false,
+], 'diagnostico adicional trata ausencia de accesses sem inferir correspondencias');
+
+$failedApi = new FakeProbeApi(new RuntimeException('PRIVATE_REST_RESPONSE_OR_TOKEN'));
+$failedDiagnostic = new TopGestorAdditionalAccessDiagnostic(
+    $diagnosticSecret,
+    $failedApi,
+    new FakeAdditionalAccessSystemReader(['usuario'=>'INV_USER','senha'=>'INV_PASSWORD']),
+    new FakeAdditionalAccessDiagnosticLimiter(),
+);
+$failedResult = $failedDiagnostic->handle('POST', TopGestorAdditionalAccessDiagnostic::PATH,
+    $diagnosticHeaders($diagnosticSecret));
+ok($failedResult === ['status'=>503,'body'=>['error'=>'DIAGNOSTIC_UNAVAILABLE']],
+    'diagnostico adicional sanitiza resposta REST inesperada');
+ok(!str_contains((string)json_encode($failedResult),'PRIVATE_REST_RESPONSE_OR_TOKEN'),
+    'diagnostico adicional nao devolve mensagem de excecao sensivel');
+
+$scope = new TopGestorAdditionalSyncScope('143502:470');
+ok($scope->allows(143502,470), 'escopo permite somente o vinculo externo e local configurado');
+ok(!$scope->allows(143502,471)&&!$scope->allows(143528,470), 'escopo rejeita cliente local ou externo divergente');
+ok($scope->localClientFor(143502)===470&&$scope->localClientFor(143528)===null,
+    'escopo resolve cliente local sem aceitar evento externo nao autorizado');
+
 // Temporary, sanitized observation for Top Gestor customers 143528 and 143502.
 $observationLog = static function (array $logs): ?array {
     foreach ($logs as $log) {

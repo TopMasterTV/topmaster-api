@@ -14,6 +14,7 @@ final class TopGestorAdditionalSyncWorker
         private readonly PDO $pdo,
         private readonly AtualizacaoAutomaticaSistemaUpdater $updater,
         private readonly string $credentialHmacKey,
+        private readonly ?TopGestorAdditionalSyncScope $scope = null,
     ) {
         if (strlen($this->credentialHmacKey) < 32) {
             throw new InvalidArgumentException('CREDENTIAL_HMAC_KEY_INVALID');
@@ -44,22 +45,28 @@ final class TopGestorAdditionalSyncWorker
     {
         $this->pdo->beginTransaction();
         try {
-            $this->pdo->exec(<<<'SQL'
+            [$scopeSql, $scopeParameters] = $this->scopePredicate();
+            $reset = $this->pdo->prepare(<<<SQL
                 UPDATE public.topgestor_sincronizacoes_adicionais
                 SET status = 'pendente', bloqueado_em = NULL,
                     disponivel_em = clock_timestamp(), atualizado_em = clock_timestamp(),
                     codigo_falha = 'WORKER_LEASE_EXPIRED'
                 WHERE status = 'executando'
                   AND bloqueado_em < clock_timestamp() - INTERVAL '5 minutes'
+                  {$scopeSql}
                 SQL);
-            $row = $this->pdo->query(<<<'SQL'
+            $reset->execute($scopeParameters);
+            $select = $this->pdo->prepare(<<<SQL
                 SELECT *
                 FROM public.topgestor_sincronizacoes_adicionais
                 WHERE status = 'pendente' AND disponivel_em <= clock_timestamp()
+                  {$scopeSql}
                 ORDER BY disponivel_em, id
                 FOR UPDATE SKIP LOCKED
                 LIMIT 1
-                SQL)->fetch(PDO::FETCH_ASSOC);
+                SQL);
+            $select->execute($scopeParameters);
+            $row = $select->fetch(PDO::FETCH_ASSOC);
             if (!is_array($row)) {
                 $this->pdo->commit();
                 return null;
@@ -82,8 +89,15 @@ final class TopGestorAdditionalSyncWorker
 
     private function process(array $job): string
     {
+        if ($this->scope !== null && !$this->scope->allows(
+            (int)$job['topgestor_customer_id'],
+            (int)$job['cliente_id'],
+        )) return $this->finishFailure($job, 'WORKER_SCOPE_REJECTED', false);
         $system = $this->loadSystem((int)$job['sistema_id']);
         if ($system === null) return $this->finishFailure($job, 'SYSTEM_NOT_FOUND', false);
+        if ((int)$system['cliente_id'] !== (int)$job['cliente_id']) {
+            return $this->finishFailure($job, 'SYSTEM_CLIENT_BINDING_CHANGED', false);
+        }
         $binding = hash_hmac(
             'sha256',
             (string)$system['usuario']."\0".(string)$system['senha'],
@@ -292,5 +306,19 @@ final class TopGestorAdditionalSyncWorker
     private function bindNullable(PDOStatement $statement, string $name, mixed $value, int $type): void
     {
         $statement->bindValue($name, $value, $value === null ? PDO::PARAM_NULL : $type);
+    }
+
+    /** @return array{0:string,1:array<string,int>} */
+    private function scopePredicate(): array
+    {
+        if ($this->scope === null) return ['', []];
+        $clauses = [];
+        $parameters = [];
+        foreach ($this->scope->pairs() as $index=>$pair) {
+            $clauses[] = "(topgestor_customer_id=:scope_external_{$index} AND cliente_id=:scope_local_{$index})";
+            $parameters["scope_external_{$index}"] = $pair['external_customer_id'];
+            $parameters["scope_local_{$index}"] = $pair['local_client_id'];
+        }
+        return [' AND ('.implode(' OR ', $clauses).')', $parameters];
     }
 }

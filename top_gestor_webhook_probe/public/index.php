@@ -3,7 +3,9 @@
 declare(strict_types=1);
 
 require_once dirname(__DIR__) . '/src/TopGestorPostgresProcessor.php';
+require_once dirname(__DIR__) . '/src/TopGestorAdditionalSyncScope.php';
 require_once dirname(__DIR__) . '/src/TopGestorAdditionalSyncQueue.php';
+require_once dirname(__DIR__) . '/src/TopGestorAdditionalAccessDiagnostic.php';
 require_once dirname(__DIR__) . '/src/TopGestorConnectionDiagnostic.php';
 require_once dirname(__DIR__) . '/src/Probe.php';
 require_once dirname(__DIR__) . '/src/TopGestorPilotSimulation.php';
@@ -122,6 +124,39 @@ if ($method === 'GET' && $path === TopGestorConnectionDiagnostic::PATH) {
         header('Cache-Control: no-store');
         http_response_code(503);
         echo 'DIAGNOSTIC_UNAVAILABLE';
+    }
+    exit;
+}
+if ($method === 'POST' && $path === TopGestorAdditionalAccessDiagnostic::PATH) {
+    header('Cache-Control: no-store');
+    try {
+        if (getenv('TOPGESTOR_ADDITIONAL_ACCESS_DIAGNOSTIC_ENABLED') !== '1') {
+            throw new RuntimeException('DIAGNOSTIC_DISABLED');
+        }
+        $webhookSecret = getenv('TOPGESTOR_WEBHOOK_SECRET');
+        $databaseUrl = getenv('TOPGESTOR_DATABASE_URL');
+        $apiToken = getenv('TOPGESTOR_API_TOKEN');
+        if (!is_string($webhookSecret) || !is_string($databaseUrl) || trim($databaseUrl) === ''
+            || !is_string($apiToken) || trim($apiToken) === '') {
+            throw new RuntimeException('DIAGNOSTIC_CONFIGURATION_INVALID');
+        }
+        $claimDirectory = getenv('TOPGESTOR_DELIVERY_DIR') ?: sys_get_temp_dir().'/topgestor-webhook-probe-deliveries';
+        $diagnostic = new TopGestorAdditionalAccessDiagnostic(
+            $webhookSecret,
+            new TopGestorProbeCurlApiClient(trim($apiToken)),
+            new TopGestorPdoAdditionalAccessSystemReader(
+                TopGestorRestrictedPdoFactory::connect(trim($databaseUrl)),
+            ),
+            new TopGestorFileAdditionalAccessDiagnosticLimiter(
+                rtrim($claimDirectory, DIRECTORY_SEPARATOR).DIRECTORY_SEPARATOR.'mateus-additional-access-diagnostic.claim',
+            ),
+        );
+        $diagnosticResult = $diagnostic->handle($method, $path, $safeHeaders);
+        http_response_code($diagnosticResult['status']);
+        echo json_encode($diagnosticResult['body'], JSON_UNESCAPED_SLASHES);
+    } catch (Throwable) {
+        http_response_code(503);
+        echo json_encode(['error'=>'DIAGNOSTIC_UNAVAILABLE'], JSON_UNESCAPED_SLASHES);
     }
     exit;
 }
@@ -296,9 +331,11 @@ try {
             $globalAutomationEnabled,
         );
         if ($globalAutomationEnabled && $additionalSyncEnqueueEnabled) {
+            $additionalSyncScope = requiredProbeEnvironment('TOPGESTOR_ADDITIONAL_SYNC_SCOPE');
             $additionalSyncEnqueuer = new TopGestorPdoAdditionalSyncEnqueuer(
                 $persistencePdo,
                 $credentialHmacKey,
+                new TopGestorAdditionalSyncScope($additionalSyncScope),
             );
         }
     }

@@ -411,7 +411,7 @@ final class FakeAdditionalSyncEnqueuer implements TopGestorAdditionalSyncEnqueue
     }
 }
 
-// Temporary, sanitized observation of additional accesses for customer 36.
+// Temporary, sanitized observation for Top Gestor customer 143528 (local customer 36).
 $observationLog = static function (array $logs): ?array {
     foreach ($logs as $log) {
         if (($log['result'] ?? null) === 'additional_accesses_structure_observed') return $log;
@@ -419,14 +419,14 @@ $observationLog = static function (array $logs): ?array {
     return null;
 };
 
-$nestedFixture = fixture(customerId: 36);
+$nestedFixture = fixture(customerId: 143528);
 $nestedFixture['data']['accesses'] = [
     ['username'=>'USER_FIXTURE', 'password'=>'PASSWORD_FIXTURE'],
     ['usuario'=>'ADDITIONAL_USER', 'senha'=>'ADDITIONAL_PASSWORD'],
     ['username'=>'INCOMPLETE_USER'],
     'INVALID_ACCESS',
 ];
-$nestedEvent = signed($secret, 36, 'delivery-observation-nested');
+$nestedEvent = signed($secret, 143528, 'delivery-observation-nested');
 $nestedDirectory = directory('observation-nested');
 $nestedLogs = [];
 $nestedResult = probe(
@@ -454,10 +454,10 @@ foreach (['USER_FIXTURE','PASSWORD_FIXTURE','ADDITIONAL_USER','ADDITIONAL_PASSWO
 }
 cleanup($nestedDirectory);
 
-$rootFixture = fixture(customerId: 36);
+$rootFixture = fixture(customerId: 143528);
 unset($rootFixture['data']['accesses']);
 $rootFixture['accesses'] = [['username'=>'ROOT_USER', 'password'=>'ROOT_PASSWORD']];
-$rootEvent = signed($secret, 36, 'delivery-observation-root');
+$rootEvent = signed($secret, 143528, 'delivery-observation-root');
 $rootDirectory = directory('observation-root');
 $rootLogs = [];
 $rootResult = probe(
@@ -481,9 +481,9 @@ $encodedRootLogs = json_encode($rootLogs);
 ok(is_string($encodedRootLogs)&&!str_contains($encodedRootLogs,'ROOT_USER')&&!str_contains($encodedRootLogs,'ROOT_PASSWORD'), 'root.accesses permanece sanitizado');
 cleanup($rootDirectory);
 
-$invalidFixture = fixture(customerId: 36);
+$invalidFixture = fixture(customerId: 143528);
 $invalidFixture['data']['accesses'] = ['not'=>'a-list'];
-$invalidEvent = signed($secret, 36, 'delivery-observation-invalid');
+$invalidEvent = signed($secret, 143528, 'delivery-observation-invalid');
 $invalidDirectory = directory('observation-invalid');
 $invalidLogs = [];
 $invalidResult = probe(
@@ -503,8 +503,8 @@ ok($invalidResult['status']===200&&($invalidObservation['accesses_location']??nu
 ok(($invalidObservation['accesses_count']??null)===0&&($invalidObservation['accesses_with_required_fields']??null)===0, 'estrutura invalida nao produz contagens enganosas');
 cleanup($invalidDirectory);
 
-$otherCustomerFixture = fixture(customerId: 37);
-$otherCustomerEvent = signed($secret, 37, 'delivery-observation-other-customer');
+$otherCustomerFixture = fixture(customerId: 36);
+$otherCustomerEvent = signed($secret, 36, 'delivery-observation-other-customer');
 $otherCustomerDirectory = directory('observation-other-customer');
 $otherCustomerLogs = [];
 $otherCustomerResult = probe(
@@ -522,8 +522,8 @@ $otherCustomerResult = probe(
 ok($otherCustomerResult['status']===200&&$observationLog($otherCustomerLogs)===null, 'observacao nao registra informacoes de outros clientes');
 cleanup($otherCustomerDirectory);
 
-$failingObservationFixture = fixture(customerId: 36);
-$failingObservationEvent = signed($secret, 36, 'delivery-observation-logger-failure');
+$failingObservationFixture = fixture(customerId: 143528);
+$failingObservationEvent = signed($secret, 143528, 'delivery-observation-logger-failure');
 $failingObservationDirectory = directory('observation-logger-failure');
 $failingObservationLogs = [];
 $mainWriteProcessor = new FakeMainWriteProcessor();

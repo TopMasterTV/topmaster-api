@@ -1,0 +1,28 @@
+name: Validate Top Gestor PostgreSQL 18
+
+on:
+  pull_request:
+    paths:
+      - "migrations/**"
+      - "sistema_vencimento_persistencia.php"
+      - "atualizacao_automatica_executor.php"
+      - "top_gestor_webhook_probe/**"
+      - "tests/topgestor_*"
+      - "tests/topgestor_postgres18/**"
+      - ".github/workflows/validate-topgestor-postgres18.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  postgres18:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run isolated PostgreSQL 18 suite
+        run: >-
+          docker compose
+          -f tests/topgestor_postgres18/compose.yaml
+          up --build --abort-on-container-exit --exit-code-from tests

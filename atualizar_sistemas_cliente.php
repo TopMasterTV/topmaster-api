@@ -1,6 +1,7 @@
 <?php
 header("Content-Type: application/json");
 require_once __DIR__ . '/sistema_vencimento_persistencia.php';
+require_once __DIR__ . '/sistema_atualizacao_processor.php';
 
 $cliente_id = $_POST['cliente_id'] ?? '';
 
@@ -36,55 +37,15 @@ $stmt->execute([':cliente_id' => $cliente_id]);
 
 $sistemas = $stmt->fetchAll(PDO::FETCH_ASSOC);
 $falhas = 0;
+$processor = new SistemaAtualizacaoProcessor();
 
 foreach ($sistemas as $s) {
 
-    $url = rtrim($s['url'], '/');
-    $user = $s['usuario'];
-    $pass = $s['senha'];
-
-    if (!$url || !$user || !$pass) { $falhas++; continue; }
-
-    $status = null;
-    $exp_date = null;
-    $vencimento = null;
-
-    // 🔥 PLAYER API
-    try {
-        $apiUrl = "$url/player_api.php?username=$user&password=$pass";
-
-        $response = @file_get_contents($apiUrl);
-
-        if ($response) {
-            $data = json_decode($response, true);
-
-            if (isset($data['user_info'])) {
-                $status = $data['user_info']['status'] ?? null;
-                $exp_date = $data['user_info']['exp_date'] ?? null;
-
-                if ($exp_date) {
-                    $vencimento = date('Y-m-d', $exp_date);
-                }
-            }
-        }
-    } catch (Exception $e) {}
-
-    // 🔥 FALLBACK M3U
-    if (!$status) {
-        try {
-            if (!empty($s['m3u_url'])) {
-                $m3u = @file_get_contents($s['m3u_url']);
-
-                if ($m3u && strpos($m3u, "#EXTM3U") !== false) {
-                    $status = 'Active';
-                }
-            }
-        } catch (Exception $e) {}
-    }
-
-    // 🔥 SE NÃO TEM DATA NOVA → MANTÉM ANTIGA
-    if (!$vencimento && !empty($s['vencimento'])) {
-        $vencimento = $s['vencimento'];
+    $resultado = $processor->processar($s + ['vencimento_anterior'=>$s['vencimento'] ?? null]);
+    if (($resultado['status'] ?? 'falha') === 'falha') {
+        // Nao persiste valores parciais: a data/status anteriores permanecem.
+        $falhas++;
+        continue;
     }
 
     // 🔥 UPDATE SEM TRAVAS
@@ -93,7 +54,7 @@ foreach ($sistemas as $s) {
         $aplicacao = SistemaVencimentoPersistencia::aplicarEmTransacao($pdo,[
             'sistema_id'=>(int)$s['id'],'cliente_id'=>(int)$s['cliente_id'],
             'versao'=>(int)$s['baseline_versao'],'vencimento'=>$s['vencimento']??null,
-        ],['status'=>$status,'exp_date'=>$exp_date,'vencimento'=>$vencimento],'manual');
+        ],['status'=>$resultado['status_sistema'],'exp_date'=>$resultado['exp_date'],'vencimento'=>$resultado['vencimento_novo']],'manual');
         $pdo->commit();
         if (($aplicacao['status'] ?? 'falha') !== 'atualizado') $falhas++;
     } catch (Throwable $e) {

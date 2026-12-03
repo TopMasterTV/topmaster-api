@@ -41,6 +41,11 @@ $falha=$invalido->atualizar(['sistema_id'=>10,'url'=>'https://seguro.test','usua
 xtreamOk(($falha['codigo_falha']??'')==='RESPOSTA_SEM_VENCIMENTO','rejeita resposta sem exp_date valido');
 
 $fonte=file_get_contents(dirname(__DIR__).'/atualizacao_automatica_executor.php');
-xtreamOk(!str_contains($fonte,'TopMaster-Automacao/1.0'),'nao envia user-agent exclusivo da automacao');
-xtreamOk(str_contains($fonte,"private readonly int \$timeout=15"),'usa o mesmo timeout de 15 segundos do fluxo manual');
-xtreamOk(str_contains($fonte,"CURLOPT_USERAGENT=>'Mozilla/5.0'"),'usa o mesmo user-agent aceito no fluxo manual');
+$processadorFonte=file_get_contents(dirname(__DIR__).'/sistema_atualizacao_processor.php');
+xtreamOk(!str_contains($fonte.$processadorFonte,'TopMaster-Automacao/1.0'),'nao envia user-agent exclusivo da automacao');
+xtreamOk(
+    str_contains($fonte,'int $timeout=15')
+        && str_contains($processadorFonte,'private readonly int $timeout = 15'),
+    'usa o mesmo timeout padrao de 15 segundos do fluxo manual'
+);
+xtreamOk(str_contains($processadorFonte,"CURLOPT_USERAGENT => 'Mozilla/5.0'"),'usa o mesmo user-agent aceito no fluxo manual');

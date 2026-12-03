@@ -186,7 +186,7 @@ final class AtualizacaoAutomaticaPdoStore implements AtualizacaoAutomaticaExecut
 
 final class AtualizacaoAutomaticaXtreamUpdater implements AtualizacaoAutomaticaSistemaUpdater {
     private readonly SistemaAtualizacaoProcessor $processor;
-    public function __construct(private readonly PDO $pdo, int $timeout=10, ?Closure $transporte=null, private readonly ?Closure $persistencia=null) {
+    public function __construct(private readonly PDO $pdo, int $timeout=15, ?Closure $transporte=null, private readonly ?Closure $persistencia=null) {
         $this->processor = new SistemaAtualizacaoProcessor($timeout, $transporte);
     }
     public function atualizar(array $s): array {

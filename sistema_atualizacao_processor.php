@@ -8,7 +8,7 @@ declare(strict_types=1);
 final class SistemaAtualizacaoProcessor
 {
     public function __construct(
-        private readonly int $timeout = 10,
+        private readonly int $timeout = 15,
         private readonly ?Closure $transporte = null,
     ) {}
 
@@ -95,6 +95,7 @@ final class SistemaAtualizacaoProcessor
             CURLOPT_CONNECTTIMEOUT => $this->timeout,
             CURLOPT_TIMEOUT => $this->timeout,
             CURLOPT_HTTPGET => true,
+            CURLOPT_USERAGENT => 'Mozilla/5.0',
         ]);
         $corpo = curl_exec($ch);
         $erro = curl_errno($ch);

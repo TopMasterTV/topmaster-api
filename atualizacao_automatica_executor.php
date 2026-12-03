@@ -2,6 +2,7 @@
 declare(strict_types=1);
 
 require_once __DIR__.'/sistema_vencimento_persistencia.php';
+require_once __DIR__.'/sistema_atualizacao_processor.php';
 
 interface AtualizacaoAutomaticaExecutorStore {
     public function reservarCiclo(): array;
@@ -184,59 +185,18 @@ final class AtualizacaoAutomaticaPdoStore implements AtualizacaoAutomaticaExecut
 }
 
 final class AtualizacaoAutomaticaXtreamUpdater implements AtualizacaoAutomaticaSistemaUpdater {
-    public function __construct(private readonly PDO $pdo, private readonly int $timeout=15, private readonly ?Closure $transporte=null, private readonly ?Closure $persistencia=null) {}
+    private readonly SistemaAtualizacaoProcessor $processor;
+    public function __construct(private readonly PDO $pdo, int $timeout=15, ?Closure $transporte=null, private readonly ?Closure $persistencia=null) {
+        $this->processor = new SistemaAtualizacaoProcessor($timeout, $transporte);
+    }
     public function atualizar(array $s): array {
-        $consulta=$this->prepararConsulta($s);
-        if ($consulta===null) return $this->falha('CREDENCIAIS_INCOMPLETAS','URL, usuario ou senha ausente');
-        $res=$this->consultar((string)$consulta['api']);
-        if (!$res['ok']) return $this->falha((string)$res['codigo'],(string)$res['detalhe']);
-        $dados=json_decode((string)$res['corpo'],true); $exp=is_array($dados)?($dados['user_info']['exp_date']??null):null;
-        if (!is_numeric($exp)||(int)$exp<=0) return $this->falha('RESPOSTA_SEM_VENCIMENTO','Resposta sem vencimento valido');
-        $v=(new DateTimeImmutable('@'.(int)$exp))->setTimezone(new DateTimeZone('America/Sao_Paulo'))->format('Y-m-d');
-        $hoje=(new DateTimeImmutable('today',new DateTimeZone('America/Sao_Paulo')))->format('Y-m-d');
-        $valores=['status'=>$v>=$hoje?'Active':'Expired','exp'=>(int)$exp,'v'=>$v,'id'=>(int)$s['sistema_id']];
-        if ($this->persistencia!==null) { ($this->persistencia)($valores); }
-        return ['status'=>$v===($s['vencimento_anterior']??null)?'sem_alteracao':'atualizado','status_sistema'=>$valores['status'],'exp_date'=>$valores['exp'],'vencimento_novo'=>$v,'elegivel_novamente_em'=>'+24 hours'];
+        $resultado = $this->processor->processar($s);
+        if ($this->persistencia !== null && ($resultado['status'] ?? 'falha') !== 'falha') {
+            ($this->persistencia)([
+                'status'=>$resultado['status_sistema'], 'exp'=>$resultado['exp_date'],
+                'v'=>$resultado['vencimento_novo'], 'id'=>(int)$s['sistema_id'],
+            ]);
+        }
+        return $resultado;
     }
-
-    private function prepararConsulta(array $s): ?array {
-        $m3u=$this->uriValida($s['m3u_url']??null);
-        $url=$this->uriValida($s['url']??null);
-        $base=$this->baseUrl($url)??$this->baseUrl($m3u);
-        $u=$this->textoValido($s['usuario']??null)??$this->parametro($m3u,'username');
-        $p=$this->textoValido($s['senha']??null)??$this->parametro($m3u,'password');
-        if ($base===null||$u===null||$p===null) return null;
-        return ['api'=>$base.'/player_api.php?username='.rawurlencode($u).'&password='.rawurlencode($p)];
-    }
-
-    private function uriValida(mixed $valor): ?array {
-        $texto=$this->textoValido($valor); if ($texto===null) return null;
-        $partes=parse_url($texto);
-        if ((!is_array($partes)||empty($partes['scheme']))&&str_contains($texto,'.')&&!str_contains($texto,' ')&&!str_starts_with($texto,'/')) $partes=parse_url('http://'.$texto);
-        return is_array($partes)?$partes:null;
-    }
-    private function baseUrl(?array $uri): ?string {
-        if ($uri===null||empty($uri['scheme'])||empty($uri['host'])) return null;
-        $porta=isset($uri['port'])?':'.(int)$uri['port']:'';
-        return strtolower((string)$uri['scheme']).'://'.$uri['host'].$porta;
-    }
-    private function parametro(?array $uri,string $nome): ?string {
-        if ($uri===null||!isset($uri['query'])) return null; parse_str((string)$uri['query'],$query);
-        return $this->textoValido($query[$nome]??null);
-    }
-    private function textoValido(mixed $valor): ?string {
-        $texto=trim((string)($valor??'')); if ($texto==='') return null; $lower=strtolower($texto);
-        return in_array($lower,['pendente','null'],true)?null:$texto;
-    }
-    private function consultar(string $api): array {
-        if ($this->transporte!==null) return ($this->transporte)($api,$this->timeout);
-        $ch=curl_init($api);
-        curl_setopt_array($ch,[CURLOPT_RETURNTRANSFER=>true,CURLOPT_FOLLOWLOCATION=>true,CURLOPT_CONNECTTIMEOUT=>$this->timeout,CURLOPT_TIMEOUT=>$this->timeout,CURLOPT_HTTPGET=>true,CURLOPT_USERAGENT=>'Mozilla/5.0']);
-        $corpo=curl_exec($ch); $erro=curl_errno($ch); $http=(int)curl_getinfo($ch,CURLINFO_RESPONSE_CODE); curl_close($ch);
-        if ($erro!==0) return ['ok'=>false,'codigo'=>$erro===CURLE_OPERATION_TIMEDOUT?'TIMEOUT_PROVEDOR':'ERRO_TRANSPORTE_PROVEDOR','detalhe'=>$erro===CURLE_OPERATION_TIMEDOUT?'Tempo limite ao consultar provedor':'Falha segura de transporte ao consultar provedor'];
-        if ($http<200||$http>=300) return ['ok'=>false,'codigo'=>'HTTP_PROVEDOR','detalhe'=>'Provedor respondeu HTTP '.$http];
-        if (!is_string($corpo)||$corpo==='') return ['ok'=>false,'codigo'=>'PROVEDOR_INDISPONIVEL','detalhe'=>'Provedor nao respondeu'];
-        return ['ok'=>true,'corpo'=>$corpo];
-    }
-    private function falha(string $c,string $d): array { return ['status'=>'falha','codigo_falha'=>$c,'detalhe_falha'=>$d,'elegivel_novamente_em'=>'+1 hour']; }
 }

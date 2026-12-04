@@ -27,7 +27,7 @@ RUN php -l /app/src/Probe.php \
     && php -l /app/atualizacao_automatica_executor.php \
     && php -l /app/tests/run.php \
     && php /app/tests/run.php \
-    && test "$(php /app/bin/process_additional_sync.php 2>&1 || true)" = "ADDITIONAL_SYNC_CONFIGURATION_INVALID" \
+    && test "$(TOPGESTOR_DATABASE_URL= TOPGESTOR_CREDENTIAL_HMAC_KEY= TOPGESTOR_ADDITIONAL_SYNC_SCOPE= php /app/bin/process_additional_sync.php 2>&1 || true)" = "ADDITIONAL_SYNC_CONFIGURATION_INVALID" \
     && rm -rf /app/tests
 
 RUN addgroup -S probe \

@@ -27,8 +27,19 @@ RUN php -l /app/src/Probe.php \
     && php -l /app/atualizacao_automatica_executor.php \
     && php -l /app/tests/run.php \
     && php /app/tests/run.php \
-    && test "$(TOPGESTOR_DATABASE_URL= TOPGESTOR_CREDENTIAL_HMAC_KEY= TOPGESTOR_ADDITIONAL_SYNC_SCOPE= php /app/bin/process_additional_sync.php 2>&1 || true)" = "ADDITIONAL_SYNC_CONFIGURATION_INVALID" \
-    && rm -rf /app/tests
+    && echo "TOP_GESTOR_BUILD_SUITE_PASS" \
+    && echo "TOP_GESTOR_BUILD_WORKER_GUARD_START" \
+    && worker_guard_output="$(TOPGESTOR_DATABASE_URL= TOPGESTOR_CREDENTIAL_HMAC_KEY= TOPGESTOR_ADDITIONAL_SYNC_SCOPE= php /app/bin/process_additional_sync.php 2>&1 || true)" \
+    && printf 'TOP_GESTOR_BUILD_WORKER_GUARD_OUTPUT_LENGTH=%s\n' "${#worker_guard_output}" \
+    && if [ "$worker_guard_output" = "ADDITIONAL_SYNC_CONFIGURATION_INVALID" ]; then \
+        echo "TOP_GESTOR_BUILD_WORKER_GUARD_MATCH"; \
+    else \
+        echo "TOP_GESTOR_BUILD_WORKER_GUARD_MISMATCH"; \
+        exit 1; \
+    fi \
+    && echo "TOP_GESTOR_BUILD_WORKER_GUARD_PASS" \
+    && rm -rf /app/tests \
+    && echo "TOP_GESTOR_BUILD_TESTS_REMOVED"
 
 RUN addgroup -S probe \
     && adduser -S -G probe probe \

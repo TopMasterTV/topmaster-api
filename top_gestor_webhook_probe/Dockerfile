@@ -10,6 +10,7 @@ COPY top_gestor_webhook_probe/bin /app/bin
 COPY top_gestor_webhook_probe/tests /app/tests
 COPY sistema_vencimento_persistencia.php /app/sistema_vencimento_persistencia.php
 COPY atualizacao_automatica_executor.php /app/atualizacao_automatica_executor.php
+COPY sistema_atualizacao_processor.php /app/sistema_atualizacao_processor.php
 
 RUN php -l /app/src/Probe.php \
     && php -l /app/src/TopGestorConnectionDiagnostic.php \
@@ -25,6 +26,7 @@ RUN php -l /app/src/Probe.php \
     && php -l /app/bin/process_additional_sync.php \
     && php -l /app/sistema_vencimento_persistencia.php \
     && php -l /app/atualizacao_automatica_executor.php \
+    && php -l /app/sistema_atualizacao_processor.php \
     && php -l /app/tests/run.php \
     && php /app/tests/run.php \
     && echo "TOP_GESTOR_BUILD_SUITE_PASS" \

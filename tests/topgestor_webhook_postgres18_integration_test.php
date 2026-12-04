@@ -154,6 +154,25 @@ topgestorPgOk(is_array($singleHistory)&&$singleHistory['resultado']==='atualizad
 $pdo->exec('SET ROLE topgestor_test_restricted');$singleDuplicate=$globalProcessor->process($singleMain,$singleApplyContext,'write');$pdo->exec('RESET ROLE');
 topgestorPgOk(($singleDuplicate['code']??null)==='EVENT_DUPLICATE'&&$singleDuplicate['writes_executed']===0&&(int)$pdo->query('SELECT versao FROM topmaster_sistema_vencimento_versoes WHERE sistema_id=1200')->fetchColumn()===2,'repeticao da entrega do sistema unico permanece idempotente');
 
+// Duas renovacoes legitimas e distintas nao possuem cooldown. Uma escrita
+// manual intermediaria da mesma data tambem nao pode bloquear o novo prazo
+// REST confirmado, mas o UPDATE final continua condicionado ao estado lido.
+$singleMain['data_de_vencimento']='2027-02-03';
+$singleRestSecond=static fn(): array => ['data'=>['id'=>879]+$singleMain];
+$singleSecondContext=['event_key'=>hash('sha256','single-second-renewal'),'event_type'=>'renewal.panel_succeeded','customer_id'=>879,'ordering_trusted'=>false,'reconcile_current_rest'=>true,'rest_confirmation'=>$singleRestSecond];
+$pdo->exec('SET ROLE topgestor_test_restricted');$singleSecond=$globalProcessor->process($singleMain,$singleSecondContext,'write');$pdo->exec('RESET ROLE');
+topgestorPgResultOk($singleSecond['status']==='aplicado'&&$singleSecond['writes_executed']===1,'segunda renovacao valida aplica imediatamente sem janela de 24 horas',$singleSecond);
+topgestorPgOk($pdo->query("SELECT vencimento::text FROM sistemas WHERE id=1200")->fetchColumn()==='2027-02-03','segunda renovacao grava a nova data confirmada');
+
+$pdo->exec("SET LOCAL topmaster.vencimento_origem = 'manual'");
+$pdo->exec("UPDATE sistemas SET vencimento='2027-02-03' WHERE id=1200");
+$singleMain['data_de_vencimento']='2027-03-03';
+$singleRestAfterSameDateManual=static fn(): array => ['data'=>['id'=>879]+$singleMain];
+$singleAfterSameDateManualContext=['event_key'=>hash('sha256','single-after-same-date-manual'),'event_type'=>'renewal.panel_succeeded','customer_id'=>879,'ordering_trusted'=>false,'reconcile_current_rest'=>true,'rest_confirmation'=>$singleRestAfterSameDateManual];
+$pdo->exec('SET ROLE topgestor_test_restricted');$singleAfterSameDateManual=$globalProcessor->process($singleMain,$singleAfterSameDateManualContext,'write');$pdo->exec('RESET ROLE');
+topgestorPgResultOk($singleAfterSameDateManual['status']==='aplicado'&&$singleAfterSameDateManual['writes_executed']===1,'versao intermediaria com data anterior nao bloqueia renovacao REST posterior',$singleAfterSameDateManual);
+topgestorPgOk($pdo->query("SELECT vencimento::text FROM sistemas WHERE id=1200")->fetchColumn()==='2027-03-03','renovacao posterior prevalece sobre incremento intermediario de versao');
+
 $pdo->exec("INSERT INTO clientes(id,nome,ativo) VALUES(1210,'LIVE UNICO',TRUE); INSERT INTO sistemas(id,cliente_id,usuario,senha,vencimento,marcador) VALUES(1210,1210,'LIVE_USER_FIXTURE','LIVE_PASSWORD_FIXTURE','2027-01-10','live')");
 $liveMain=['usuario'=>'LIVE_USER_FIXTURE','password'=>'LIVE_PASSWORD_FIXTURE','data_de_vencimento'=>'2027-02-10'];
 $liveRest=static fn(): array => ['data'=>['id'=>882]+$liveMain];

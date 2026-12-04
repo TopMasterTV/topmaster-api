@@ -444,6 +444,14 @@ final class TopGestorPdoWebhookProcessor implements TopGestorWebhookPersistenceP
             }
             $expected=(int)($prior['versao_resultante']??$prior['baseline_versao']);
             if((int)$system['baseline_versao']!==$expected){
+                if($system['vencimento']===$target){
+                    $results[]=['resultado'=>'sem_alteracao','versao_resultante'=>null,'expected_version'=>(int)$system['baseline_versao']];
+                    continue;
+                }
+                if($system['vencimento']===null||$system['vencimento']<$target){
+                    $results[]=['resultado'=>'simulado','versao_resultante'=>null,'expected_version'=>(int)$system['baseline_versao']];
+                    continue;
+                }
                 $results[]=['resultado'=>'conflito','versao_resultante'=>null,'expected_version'=>$expected];
                 $blocked=true;continue;
             }

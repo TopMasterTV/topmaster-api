@@ -106,6 +106,37 @@ function obterIdentificadoresContextoXtreamRoku(
     ];
 }
 
+function sistemaRokuEstaAutorizado(array $contexto, ?string &$motivo = null): bool
+{
+    $motivo = null;
+    $vencimento = $contexto['vencimento'] ?? null;
+
+    if ($vencimento === null || trim((string) $vencimento) === '') {
+        $motivo = 'VENCIMENTO_INVALID';
+        return false;
+    }
+
+    $fusoNegocio = new DateTimeZone('America/Sao_Paulo');
+    $dataTexto = trim((string) $vencimento);
+    $data = DateTimeImmutable::createFromFormat('!Y-m-d', $dataTexto, $fusoNegocio);
+    $erros = DateTimeImmutable::getLastErrors();
+
+    if (
+        $data === false
+        || ($erros !== false && ($erros['warning_count'] > 0 || $erros['error_count'] > 0))
+    ) {
+        $motivo = 'VENCIMENTO_INVALID';
+        return false;
+    }
+
+    if ($data < new DateTimeImmutable('today', $fusoNegocio)) {
+        $motivo = 'VENCIMENTO_EXPIRED';
+        return false;
+    }
+
+    return true;
+}
+
 /**
  * @param array<mixed> $contexto
  * @return array{
@@ -129,6 +160,15 @@ function projetarContextoXtreamRoku(
             404,
             'SYSTEM_NOT_FOUND',
             'Sistema não encontrado'
+        );
+    }
+
+    $motivoBloqueio = null;
+    if (!sistemaRokuEstaAutorizado($contexto, $motivoBloqueio)) {
+        throw new RokuContextoXtreamEndpointException(
+            403,
+            'SYSTEM_ACCESS_UNAVAILABLE',
+            'Sistema indisponível para esta operação'
         );
     }
 

@@ -121,7 +121,7 @@ function autenticarTokenRoku(PDO $pdo): array
                 token.app_tipo,
                 token.expira_em,
                 token.revogado_em,
-                cliente.ativo,
+                cliente.roku_bloqueado_administrativamente,
                 token.ultimo_uso_em,
                 (token.expira_em <= clock_timestamp()) AS expirado
             FROM cliente_tokens AS token
@@ -150,10 +150,10 @@ function autenticarTokenRoku(PDO $pdo): array
             throw new RokuAuthException(401, 'TOKEN_EXPIRED', 'Sessão expirada');
         }
 
-        if (!interpretarBooleanoRoku($sessao['ativo'])) {
+        if (interpretarBooleanoRoku($sessao['roku_bloqueado_administrativamente'])) {
             throw new RokuAuthException(
                 403,
-                'CLIENT_INACTIVE',
+                'CLIENT_ADMIN_BLOCKED',
                 'Acesso indisponível. Entre em contato com o suporte.'
             );
         }
@@ -163,7 +163,9 @@ function autenticarTokenRoku(PDO $pdo): array
                 SELECT clock_timestamp() AS agora
             )
             UPDATE cliente_tokens AS token
-            SET ultimo_uso_em = momento.agora
+            SET
+                ultimo_uso_em = momento.agora,
+                expira_em = momento.agora + INTERVAL '180 days'
             FROM momento
             WHERE token.id = :token_id
               AND token.app_tipo = 'roku'
@@ -171,7 +173,8 @@ function autenticarTokenRoku(PDO $pdo): array
               AND token.expira_em > momento.agora
               AND (
                   token.ultimo_uso_em IS NULL
-                  OR token.ultimo_uso_em < momento.agora - INTERVAL '5 minutes'
+                  OR token.ultimo_uso_em < momento.agora - INTERVAL '24 hours'
+                  OR token.expira_em < momento.agora + INTERVAL '179 days'
               )
             SQL);
         $atualizacaoUltimoUso->execute([':token_id' => $sessao['token_id']]);

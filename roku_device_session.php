@@ -176,7 +176,7 @@ try {
             cliente.nome,
             cliente.usuario,
             cliente.plano,
-            cliente.ativo
+            cliente.roku_bloqueado_administrativamente
         FROM client_devices AS dispositivo
         LEFT JOIN clientes AS cliente
             ON cliente.id = dispositivo.cliente_id
@@ -216,11 +216,11 @@ try {
         ]);
     }
 
-    if (!interpretarBooleanoSessaoDispositivo($registro['ativo'] ?? null)) {
+    if (interpretarBooleanoSessaoDispositivo($registro['roku_bloqueado_administrativamente'] ?? null)) {
         $pdo->commit();
         responderErroSessaoDispositivo(
             403,
-            'CLIENT_INACTIVE',
+            'CLIENT_ADMIN_BLOCKED',
             'Acesso indisponivel. Entre em contato com o suporte.'
         );
     }
@@ -244,7 +244,7 @@ try {
             :app_tipo,
             :app_version,
             :device_id_hash,
-            NOW() + INTERVAL '30 days'
+            NOW() + INTERVAL '180 days'
         )
         SQL);
     $insercaoToken->execute([
@@ -262,7 +262,7 @@ try {
         'data' => [
             'access_token' => $tokenOriginal,
             'token_type' => 'Bearer',
-            'expires_in' => 2592000,
+            'expires_in' => 15552000,
             'cliente' => [
                 'id' => (int) $registro['cliente_existente_id'],
                 'nome' => $registro['nome'],

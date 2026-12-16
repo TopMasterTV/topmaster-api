@@ -56,7 +56,7 @@ function contextoXtreamSintetico(): array
         'm3u_url' => null,
         'status' => 'Active',
         'exp_date' => null,
-        'vencimento' => null,
+        'vencimento' => '2099-12-31',
     ];
 }
 

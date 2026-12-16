@@ -473,7 +473,7 @@ try {
             usuario,
             senha,
             plano,
-            ativo
+            roku_bloqueado_administrativamente
         FROM clientes
         WHERE usuario = :usuario
         LIMIT 1
@@ -520,6 +520,7 @@ try {
             throw new RuntimeException('Falha ao atualizar credencial');
         }
 
+        $pdo->exec("SET LOCAL topmaster.skip_roku_credential_revocation = '1'");
         $atualizacaoSenha = $pdo->prepare(
             'UPDATE clientes SET senha = :senha WHERE id = :id'
         );
@@ -531,9 +532,9 @@ try {
 
     limparRateLimits($pdo, $hashUsuarioRateLimit, $hashIpRateLimit);
 
-    if (!interpretarBooleanoPostgres($cliente['ativo'] ?? null)) {
+    if (interpretarBooleanoPostgres($cliente['roku_bloqueado_administrativamente'] ?? null)) {
         $pdo->commit();
-        responderErro(403, 'CLIENT_INACTIVE', 'Acesso indisponível. Entre em contato com o suporte.');
+        responderErro(403, 'CLIENT_ADMIN_BLOCKED', 'Acesso indisponível. Entre em contato com o suporte.');
     }
 
     $tokenOriginal = bin2hex(random_bytes(32));
@@ -555,7 +556,7 @@ try {
             :app_tipo,
             :app_version,
             :device_id_hash,
-            NOW() + INTERVAL '30 days'
+            NOW() + INTERVAL '180 days'
         )
         SQL);
     $insercaoToken->execute([
@@ -573,7 +574,7 @@ try {
         'data' => [
             'access_token' => $tokenOriginal,
             'token_type' => 'Bearer',
-            'expires_in' => 2592000,
+            'expires_in' => 15552000,
             'cliente' => [
                 'id' => (int) $cliente['id'],
                 'nome' => $cliente['nome'],
